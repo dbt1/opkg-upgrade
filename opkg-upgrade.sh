@@ -17,7 +17,10 @@
 
 
 ### Initialization
-OPKGUPVERSION="0.4.1"
+VERSION_MAJOR="0"
+VERSION_MINOR="4"
+VERSION_PATCH="1"
+OPKGUPVERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
 OPKGBIN="$(command -v opkg 2>/dev/null)"
 SSMTPBIN="$(command -v ssmtp 2>/dev/null)"
 MSMTPBIN="$(command -v msmtp 2>/dev/null)"
