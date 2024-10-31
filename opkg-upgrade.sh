@@ -18,8 +18,8 @@
 
 ### Initialization
 VERSION_MAJOR="0"
-VERSION_MINOR="4"
-VERSION_PATCH="1"
+VERSION_MINOR="1"
+VERSION_PATCH="0"
 OPKGUPVERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
 OPKGBIN="$(command -v opkg 2>/dev/null)"
 SSMTPBIN="$(command -v ssmtp 2>/dev/null)"
