@@ -1,668 +1,708 @@
 #!/bin/sh
-###############################################
-# Gustavo Arnosti Neves
-#
+#############################################################################################
+# opkg-upgrade (POSIX-compatible, Tuxbox/OpenWrt friendly)
+# based up opkg-upgrade by Gustavo Arnosti Neves see: https://github.com/tavinus/opkg-upgrade
 # Created: May / 2017
 # Updated: Dec / 2018
-# Adapted for Tuxbox Jan / 2021, 2024 by Thilo Graf
 #
-# Upgrade packages listed by:
-# opkg list-upgradable
+# Adapted for Tuxbox Jan / 2021, 2024, refactored 2025 by Thilo Graf
+# Combines:
+# - Minimal, efficient core
+# - Backup/Rollback of config files (no tar -T; BusyBox-friendly)
+# - JSON/JSONL output for GUI integration
+# - Safe for embedded systems: low I/O, no bashisms, minimal forks
 #
-# Will list packages and ask for confirmation
-# Use ./opkg-upgrade.sh --help for more info
-#
-# This Script as origin forked from: https://github.com/tavinus/opkg-upgrade
-# This Script https://github.com/tuxbox-neutrino/opkg-upgrade
+# Tested shell model: BusyBox ash / POSIX sh
+#############################################################################################
 
+VERSION_MAJOR=0
+VERSION_MINOR=5
+VERSION_PATCH=0
+SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
+SCRIPT_NAME=$(basename "$0")
 
-### Initialization
-VERSION_MAJOR="0"
-VERSION_MINOR="4"
-VERSION_PATCH="1.10"
-OPKGUPVERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
-OPKGBIN="$(command -v opkg 2>/dev/null)"
-SSMTPBIN="$(command -v ssmtp 2>/dev/null)"
-MSMTPBIN="$(command -v msmtp 2>/dev/null)"
-BANNERSTRING="Simple OPKG Updater v$OPKGUPVERSION"
-TIMESTAMP="$(date '+%Y/%m/%d %H:%M:%S' 2>/dev/null)"
-OPKGUP_INSTALL_DIR='/usr/sbin'
-OS_RELEASE_FILE="/etc/os_release"
-DEVICE_NAME="$(uname -n)"
-HTML_FONT="font-family:'Trebuchet MS', Helvetica, sans-serif;"
+# Defaults (prefer RAM for logs on embedded systems)
+LOG_FILE=${LOG_FILE:-/tmp/opkg-upgrade.log}
+LOCK_FILE=${LOCK_FILE:-/var/lock/opkg-upgrade.lock}
+BACKUP_DIR=${BACKUP_DIR:-/tmp/opkg-backup}
 
-### Silly SH
-TRUE=0
-FALSE=1
+# Thresholds (tune for embedded)
+MIN_FREE_SPACE_KB=${MIN_FREE_SPACE_KB:-10240}   # 10 MB
+MIN_FREE_MEMORY_KB=${MIN_FREE_MEMORY_KB:-4096}  # 4 MB
 
-### Execution FLAGS
-QUIET_MODE=$FALSE
-CHECK_UPDATES_FLAG=$TRUE
-FORCE_FLAG=$FALSE
-JUST_CHECK_FLAG=$FALSE
-JUST_PRINT_FLAG=$FALSE
-SSMTP_SEND_FLAG=$FALSE
-MSMTP_SEND_FLAG=$FALSE
-SEND_TO=""
-ALWAYS_SEND_FLAG=$FALSE
-HTML_FORMAT=$TRUE
-JUST_PRINT_HTML_FLAG=$FALSE
+# Flags (runtime)
+ASSUME_YES=0
+DRY_RUN=0
+QUIET=0
+DEBUG=0
+JSON_SUMMARY=0
+JSONL_STREAM=0
+BACKUP_ENABLED=1
+KEEP_BACKUPS=0
+ALLOW_DOWNGRADES=0
+SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
 
-### This scripts name
-OPKGUP_NAME="$(basename $0)"
-OPKGUP_LOCATION="$(readlink -f $0)"
+# Collected state
+UPGR_LIST=""         # newline-separated "name|old|new"
+SKIPPED_LIST=""      # newline-separated "name|new|reason"
+UPGRADED_LIST=""     # newline-separated "name|old|new"
+FAILED_LIST=""       # newline-separated "name|old|new|reason"
+BACKED_UP_LIST=""    # newline-separated "name|backup_path"
 
-### Execution vars, populated later
-PACKS=""
-PACKS_NAMES=""
-PACKS_COUNT=0
+# Transaction state
+TRANSACTION_ID=""
+TRANSACTION_ACTIVE=0
 
+###############################################################################
+# Utilities (no bashisms)
+###############################################################################
 
-
-
-########################### FUNCTIONS STARTS
-
-# Load info from /etc/os_release into memory
-source_release() {
-    if is_file "$OS_RELEASE_FILE"; then
-        . "$OS_RELEASE_FILE"
-    fi
+now_ts() {
+  date '+%Y-%m-%d %H:%M:%S'
 }
 
-# get opkg packages listings and upgradable info
-opkg_init() {
-    check_for_opkg
-    if should_run_update; then
-        opkg_update
+log_info() {
+  ts=$(now_ts)
+  if [ "$QUIET" -eq 0 ]; then
+    printf '%s [%s] [INFO] %s\n' "$ts" "$SCRIPT_NAME" "$*" | tee -a "$LOG_FILE" >/dev/null
+  else
+    printf '%s [%s] [INFO] %s\n' "$ts" "$SCRIPT_NAME" "$*" >>"$LOG_FILE"
+  fi
+}
+
+log_warn() {
+  ts=$(now_ts)
+  if [ "$QUIET" -eq 0 ]; then
+    printf '%s [%s] [WARN] %s\n' "$ts" "$SCRIPT_NAME" "$*" | tee -a "$LOG_FILE" >&2 >/dev/null
+  else
+    printf '%s [%s] [WARN] %s\n' "$ts" "$SCRIPT_NAME" "$*" >>"$LOG_FILE"
+  fi
+}
+
+log_err() {
+  ts=$(now_ts)
+  printf '%s [%s] [ERROR] %s\n' "$ts" "$SCRIPT_NAME" "$*" | tee -a "$LOG_FILE" >&2 >/dev/null
+}
+
+log_dbg() {
+  if [ "$DEBUG" -eq 1 ]; then
+    ts=$(now_ts)
+    if [ "$QUIET" -eq 0 ]; then
+      printf '%s [%s] [DEBUG] %s\n' "$ts" "$SCRIPT_NAME" "$*" | tee -a "$LOG_FILE" >/dev/null
     else
-        message_ends "Ignoring package lists update"
+      printf '%s [%s] [DEBUG] %s\n' "$ts" "$SCRIPT_NAME" "$*" >>"$LOG_FILE"
     fi
-    opkg_upgradable
+  fi
 }
 
-# main function
-main() {
-    source_release
-    print_banner
-    opkg_init
-    upgrade_check      # may exit here
-
-    local uplist="$(list_upgrades)"
-    if should_send_ssmtp || should_send_msmtp || just_print_html; then
-        if opkg_has_update || should_always_send || just_print_html; then
-            QUIET_MODE=$FALSE
-            local email_data=''
-            if is_html_email; then
-                email_data="$(print_html_email)"
-            else
-                email_data="$(print_txt_email "$uplist")"
-            fi
-            #local email_data="$(email_subject)"$'\n\n'"$(print_banner)"$'\n\n'"Report for: $DEVICE_NAME"$'\n\n'"$uplist"$'\n\n'"Generated on: $TIMESTAMP"
-            if just_print_html; then
-                echo -e "$email_data"
-                exit 0
-            else
-                if should_send_ssmtp; then
-                    echo -e "$email_data" | "$SSMTPBIN" "$SEND_TO"
-                elif should_send_msmtp; then
-                    echo -e "$email_data" | "$MSMTPBIN" "$SEND_TO"
-                fi
-                exit $?
-            fi
-        fi
-        exit 0
-    else
-        echo -e "$uplist"
-    fi
-    just_print && exit 0
-    opkg_has_update || { echo '' ; exit 0 ; }
-    
-    is_snapshot && print_snapshot_disclaimer
-
-    if ! no_confirm; then
-        if ! confirm_upgrade; then
-            echo $'Cancelled by user!\n'
-            exit 3
-        fi
-    else
-        echo ""
-    fi
-    do_upgrade
-    exit $?
-}
-
-# Just checks if upgrades are available and exits with
-# 0 - if there are updates available
-# 1 - if there are NO updates available
-# Depends on the $JUST_CHECK_FLAG to run
-upgrade_check() {
-    if just_check; then
-        opkg_has_update && exit 0
-        exit 1
-    fi
-}
-
-# Prints the list of upgrades available,
-# returns $TRUE if we have updates available, $FALSE otherwise
-list_upgrades() {
-    if opkg_has_update; then
-        echo "Packages available for upgrade: $PACKS_COUNT"$'\n'
-        #echo -e "$PACKS"
-        print_packs_txt
-        return $TRUE
-    fi
-    echo $'No packages to install!\n\n'
-    return $FALSE
-}
-
-# Print device info in plain text
-print_info_txt() {
-                                           printf "%s\n" "Device name.: $DEVICE_NAME"
-    is_not_empty "$DISTRIB_DESCRIPTION" && printf "%s\n" "Description.: $DISTRIB_DESCRIPTION"
-    is_not_empty "$DISTRIB_TARGET"      && printf "%s\n" "Target......: $DISTRIB_TARGET"
-    is_not_empty "$DISTRIB_ARCH"        && printf "%s\n" "Arch........: $DISTRIB_ARCH"
-    echo ""
-}
-
-# Pretty print package lists in plain text
-print_packs_txt() {
-    echo -ne "$PACKS" | awk '
-function rep(c, n){ s=sprintf("%" n "s",""); gsub(/ /,c,s); return s }
-BEGIN{ j=1; } NR>0{
-l[j, 1]=($1); 
-l[j, 2]=($3); 
-l[j++, 3]=($5);  
-max[1]=(length($1)>max[1]?length($1):max[1]); 
-max[2]=(length($3)>max[2]?length($3):max[2]); 
-max[3]=(length($5)>max[3]?length($5):max[3]);
-max[1]=(max[1]>=7?max[1]:7); 
-max[2]=(max[2]>=7?max[2]:7); 
-max[3]=(max[3]>=7?max[3]:7); 
-} 
-function div(){ printf "+-----+%s+%s+%s+\n", rep("-", max[1]+2), rep("-", max[2]+2), rep("-", max[3]+2) }
-function head() { printf "| %3s | %-" max[1] "s | %-" max[2] "s | %-" max[3] "s |\n", "#", "Package", "Current", "Update" }
-END {div() ; head() ; div() ; for (i=1; i<=NR; i++) printf "| %3d | %-" max[1] "s | %-" max[2] "s | %-" max[3] "s |\n", i, l[i, 1], l[i, 2], l[i, 3]; div()}'
-}
-
-### Parse CLI options
-get_options() {
-    while :; do
-        case "$1" in
-            -V|--version|--Version)
-                print_banner 'nopadding' ; exit 0 ;;
-            -h|--help|--Help)
-                print_help ; exit 0 ;;
-            -i|--install)
-                self_install "$2" ; exit $? ;;
-            -u|--upgrade-check|--upgrade-Check|--upgradecheck|--upgradeCheck)
-                QUIET_MODE=$TRUE ; JUST_CHECK_FLAG=$TRUE ; shift ;;
-            -l|--list-upgrades|--list-Upgrades|--listupgrades|--listUpgrades)
-                QUIET_MODE=$TRUE ; JUST_PRINT_FLAG=$TRUE ; shift ;;
-            -e|--email-list|--email-List|--emaillist|--emailList)
-                QUIET_MODE=$TRUE ; JUST_PRINT_HTML_FLAG=$TRUE ; shift ;;
-            -s|--ssmtp)
-                ssmtp_check "$2" ; shift ; shift ;;
-            -m|--msmtp)
-                msmtp_check "$2" ; shift ; shift ;;
-            -a|--always-send|--always-Send|--alwayssend|--alwaysSend)
-                ALWAYS_SEND_FLAG=$TRUE ; shift ;;
-            -t|--text-only|--text-Only|--textonly|--textOnly)
-                HTML_FORMAT=$FALSE ; shift ;;
-            -n|--no-pkg-update)
-                CHECK_UPDATES_FLAG=$FALSE ; shift ;;
-            -f|--force)
-                FORCE_FLAG=$TRUE ; shift ;;
-            -q|--quiet)
-                QUIET_MODE=$TRUE ; shift ;;
-            *)
-                check_invalid_opts "$1" ; break ;;
-        esac
+emit_jsonl() {
+  # Emits a single JSON line event if --jsonl is active
+  if [ "$JSONL_STREAM" -eq 1 ]; then
+    printf '{'
+    first=1
+    for kv in "$@"; do
+      key=${kv%%=*}
+      val=${kv#*=}
+      esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      if [ $first -eq 0 ]; then printf ','; fi
+      printf '"%s":"%s"' "$key" "$esc"
+      first=0
     done
+    printf '}\n'
+  fi
 }
 
-# In this script's case, just check we have and emty string and we should be fine
-check_invalid_opts() {
-    if is_not_empty "$1"; then
-        print_banner
-        echo "Invalid Option: $1"$'\n'
-        exit 2
-    fi
+append_nl() {
+  # Append a line to a variable as newline-separated list (safe for BusyBox/POSIX)
+  var="$1"
+  line="$2"
+  eval "cur=\${$var}"
+  if [ -z "$cur" ]; then
+    # Set initial value (no newline)
+    eval "$var=\$(printf '%s' \"\$line\")"
+  else
+    # Append with newline without breaking eval into multiple commands
+    eval "$var=\$(printf '%s\n%s' \"\$cur\" \"\$line\")"
+  fi
+}
+
+trim_space() {
+  s=$1
+  while [ -n "$s" ] && [ "${s# }" != "$s" ]; do s=${s# }; done
+  while [ -n "$s" ] && [ "${s% }" != "$s" ]; do s=${s% }; done
+  printf '%s' "$s"
+}
+
+have_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+###############################################################################
+# Locking
+###############################################################################
+
+acquire_lock() {
+  if have_cmd lock; then
+    lock -n "$LOCK_FILE" || { log_err "Another instance is running (lock busy)."; exit 1; }
     return 0
+  fi
+  if [ -f "$LOCK_FILE" ]; then
+    pid=$(cat "$LOCK_FILE" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      log_err "Another instance is running (pid $pid)."
+      exit 1
+    fi
+    log_warn "Removing stale lock (pid $pid)."
+    rm -f "$LOCK_FILE" 2>/dev/null
+  fi
+  echo $$ >"$LOCK_FILE" || { log_err "Cannot create lockfile."; exit 1; }
 }
 
-
-
-###### PRINTING MESSAGES
-
-# prints message to stderr
-print_error() {
-    echo "$@" >&2
+release_lock() {
+  if have_cmd lock; then
+    lock -u "$LOCK_FILE" 2>/dev/null || true
+  fi
+  rm -f "$LOCK_FILE" 2>/dev/null || true
 }
 
-# Prints Warning about upgrading beta/trunk versions
-print_snapshot_disclaimer() {
-    printf "\n%s\n%s\n%s\n%s\n" "WARNING! You are running a Beta / Snapshot / Trunk version!" "Upgrading snapshots MAY cause undesired results, including soft-bricks." "The current trunk head may not be compatible with your installed version!" "You have been warned! Proceed at your own risk!"
+###############################################################################
+# Backup/Restore Functions (config files only)
+###############################################################################
+
+start_transaction() {
+  TRANSACTION_ID=$(date +%Y%m%d-%H%M%S)
+  TRANSACTION_ACTIVE=1
+  mkdir -p "$BACKUP_DIR" || { log_err "Cannot create backup dir"; return 1; }
+  opkg list-installed > "$BACKUP_DIR/transaction-${TRANSACTION_ID}.list" 2>/dev/null || true
+  log_info "Started transaction $TRANSACTION_ID"
+  emit_jsonl event=transaction_start id="$TRANSACTION_ID"
 }
 
-# prints program name and version
-print_banner() {
-    [[ "$1" = 'error' ]] && { print_error $'\n'"$BANNERSTRING"$'\n' ; return $TRUE ; }
-    is_quiet && ! just_print && return $TRUE
-    local str=""
-    if [[ "$1" = 'nopadding' ]]; then
-        str="$BANNERSTRING"
+commit_transaction() {
+  if [ "$TRANSACTION_ACTIVE" -eq 0 ]; then return; fi
+  TRANSACTION_ACTIVE=0
+  if [ "$KEEP_BACKUPS" -eq 0 ]; then
+    rm -rf "$BACKUP_DIR"/backup-${TRANSACTION_ID}-* 2>/dev/null || true
+    rm -f "$BACKUP_DIR"/transaction-${TRANSACTION_ID}.list 2>/dev/null || true
+  fi
+  log_info "Committed transaction $TRANSACTION_ID"
+  emit_jsonl event=transaction_commit id="$TRANSACTION_ID"
+}
+
+rollback_transaction() {
+  if [ "$TRANSACTION_ACTIVE" -eq 0 ]; then return; fi
+  log_warn "Rolling back transaction $TRANSACTION_ID (configs only)..."
+  emit_jsonl event=rollback_start id="$TRANSACTION_ID"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    pkg=${line%%|*}
+    backup_path=${line#*|}
+    if [ -f "$backup_path/configs.tar.gz" ]; then
+      log_info "Restoring configs for $pkg..."
+      tar -xzf "$backup_path/configs.tar.gz" -C / 2>/dev/null || log_warn "Failed to restore $pkg configs"
+    fi
+  done <<EOF
+$BACKED_UP_LIST
+EOF
+  TRANSACTION_ACTIVE=0
+  log_warn "Rollback completed (configs restored; packages not reverted)"
+  emit_jsonl event=rollback_complete id="$TRANSACTION_ID"
+}
+
+backup_package() {
+  [ "$BACKUP_ENABLED" -eq 0 ] && return 0
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  pkg=$1
+  [ -z "$TRANSACTION_ID" ] && return 0
+  backup_path="$BACKUP_DIR/backup-${TRANSACTION_ID}-${pkg}"
+  mkdir -p "$backup_path" || return 1
+  opkg info "$pkg" > "$backup_path/info.txt" 2>/dev/null || true
+  config_files=$(opkg files "$pkg" 2>/dev/null | grep '^/etc/' || true)
+  [ -z "$config_files" ] && return 0
+  tmpdir="$backup_path/relroot"
+  mkdir -p "$tmpdir" || true
+  printf '%s\n' "$config_files" | while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    d="$tmpdir$(dirname "$f")"
+    mkdir -p "$d" 2>/dev/null || true
+    cp -p "$f" "$d/" 2>/dev/null || true
+  done
+  ( cd "$tmpdir" && tar -czf "$backup_path/configs.tar.gz" . ) 2>/dev/null || true
+  rm -rf "$tmpdir"
+  append_nl BACKED_UP_LIST "${pkg}|${backup_path}"
+  log_dbg "Backed up configs for $pkg"
+  return 0
+}
+
+###############################################################################
+# System & prereq checks
+###############################################################################
+
+ensure_root() {
+  uid=$(id -u 2>/dev/null || echo 1)
+  if [ "$uid" -ne 0 ]; then
+    log_err "Must be run as root."
+    exit 1
+  fi
+}
+
+check_binaries() {
+  have_cmd opkg || { log_err "opkg not found."; exit 1; }
+  have_cmd df || { log_err "df not found."; exit 1; }
+}
+
+check_resources() {
+  mount_point="/"
+  if [ -d "/overlay" ]; then mount_point="/overlay"; fi
+  fs_line=$(df -P "$mount_point" 2>/dev/null | awk 'NR==2{print $4 " " $6}')
+  free_kb=$(printf '%s\n' "$fs_line" | awk '{print $1}')
+  mp=$(printf '%s\n' "$fs_line" | awk '{print $2}')
+  [ -z "$free_kb" ] && free_kb=0
+  if [ "$free_kb" -lt "$MIN_FREE_SPACE_KB" ]; then
+    log_err "Insufficient disk space on $mp: ${free_kb}KB free (need ${MIN_FREE_SPACE_KB}KB)."
+    exit 1
+  fi
+  log_info "Disk space OK: ${free_kb}KB free on $mp."
+  if [ -r /proc/meminfo ]; then
+    avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)
+    [ -z "$avail" ] && avail=$(awk '/^MemFree:/{print $2}' /proc/meminfo 2>/dev/null)
+    if [ -n "$avail" ] && [ "$avail" -lt "$MIN_FREE_MEMORY_KB" ]; then
+      log_warn "Low memory: ${avail}KB available (recommended >= ${MIN_FREE_MEMORY_KB}KB)."
     else
-        str=$'\n'"$BANNERSTRING"$'\n'
+      log_info "Memory OK: ${avail:-unknown}KB available."
     fi
-    echo "$str"
+  fi
 }
 
-# prints help to screen and exits
-print_help() {
-    print_banner
-    echo "Usage: $OPKGUP_NAME [options]
-
-Options:
-  -V, --version         Show program name and version and exits
-  -h, --help            Show this help screen and exits
-  -i, --install [dir]   Install opkg-upgrade to [dir] or /usr/sbin
-                        Leave [dir] empty for default (/usr/sbin)
-  -u, --upgrade-check   Returns SUCCESS if there are updates available
-                        Quiet execution, returns 0 or 1
-  -l, --list-upgrades   Prints the list of available updates and exits
-  -e, --email-list      Prints the list of updates in html email format
-                        Includes subject, mime type and html formated data
-  -s, --ssmtp <email>   Use the system's ssmtp to send update reports
-                        You need to install and configure ssmtp beforehand
-  -m, --msmtp <email>   Use the system's msmtp to send update reports
-                        You need to install and configure msmtp beforehand
-  -a, --always-send     Send e-mail even if there are no updates
-                        By default e-mails are only sent when updates are available
-  -t, --text-only       Send e-mail in plain text format.
-                        By default, e-mails are sent in html format.
-  -n, --no-opkg-update  Skip opkg update at the beginning,
-                        may not find packages if not up to date
-  -f, --force           Do not ask for confirmation,
-                        will update everything available
-
-Notes:
-  - Short options should not be grouped. You must pass each parameter on its own.
-  - You must have a working ssmtp or msmtp install to use the email functionality.
-    Make sure you can send e-mails from it before trying from opkg-upgrade.
-
-Examples:
-  $OPKGUP_NAME -n -f      # run without updating listings and asking for upgrade
-  $OPKGUP_NAME --install  # install to /usr/sbin/opkg-upgrade
-  $OPKGUP_NAME -l         # just print upgrades available
-  $OPKGUP_NAME -e         # just print html formatted email
-  $OPKGUP_NAME -s 'mail@example.com'    # mail upgrade report if have updates
-  $OPKGUP_NAME -a -m 'mail@example.com' # mail upgrade report even if NO updates
-  $OPKGUP_NAME -u && echo 'upgrades are available' || echo 'no upgrades available'
-
-"
+check_network() {
+  if have_cmd ping; then
+    ping -c 1 -w 3 downloads.openwrt.org >/dev/null 2>&1 || ping -c 1 -w 3 8.8.8.8 >/dev/null 2>&1 || {
+      log_warn "Network check failed (continuing, opkg may fail)."
+      return 0
+    }
+    log_info "Network reachable."
+  fi
 }
 
-# prints message to screen with trailling '\r' to change the line later
-message_starts() {
-    is_quiet && return $TRUE
-    echo -n ".... | $1"$'\r'
-}
+###############################################################################
+# opkg operations
+###############################################################################
 
-# prints message to screen, closes a task message
-message_ends() {
-    is_quiet && return $TRUE
-    is_empty "$1" && mess="" || mess="$1"
-    echo "Done | $mess"
-}
-
-# checks if we have opkg available
-check_for_opkg() {
-    if ! is_executable "$OPKGBIN"; then
-        print_error $'ERROR! Could not find or run OPKG binary\n'
-        exit 1
-    fi
-}
-
-
-
-##### ERROR HANDLING
-
-# Displays a runtinme error and exits execution
-rt_exception() {
-    local r=1
-    is_empty "$2" || r=$2
-    print_error "$1"
-    exit $r
-}
-
-
-
-###### OPKG UPDATE AND UPGRADEABLE
-
-# update package listings
 opkg_update() {
-    message_starts "Updating package lists"
-    local err="$("$OPKGBIN" update 2>&1 >/dev/null)";
-    is_empty "$err" || rt_exception $'Error when trying to update the package listings.\nDebug Info:\n'"$err"
-    message_ends
+  log_info "Refreshing package lists (opkg update)..."
+  out=$(opkg update 2>&1)
+  rc=$?
+  printf '%s\n' "$out" >>"$LOG_FILE"
+  [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+  if [ $rc -ne 0 ]; then
+    log_err "opkg update failed (rc=$rc)."
+    exit 2
+  fi
 }
 
-# get list of upgradable packages
-opkg_upgradable() {
-    message_starts "Getting upgradable packages list"
-    PACKS="$($OPKGBIN list-upgradable | sort | grep -v -e 'marked HOLD or PREFER' -e 'Not selecting')"
-    #[ $? -eq 0 ] || rt_exception $'Error when trying list upgradable packages. Permissions?\n'
-    #PACKS="$(cat pkg-example.txt)" # testing
-    if ! is_empty "$PACKS"; then
-        PACKS_NAMES="$(echo -ne "$PACKS" | awk '{ printf "%s ", $1 }')"
-        #echo -ne "$PACKS" | awk '{ printf "pack: %s from: %s to: %s \n", $1, $3, $5 }'
-        PACKS_COUNT="$(echo "$PACKS" | wc -l)"
-    fi
-    message_ends
-    is_quiet || echo ""
-    return $TRUE
-}
+parse_list_upgradable() {
+  UPGR_LIST=""
+  SKIPPED_LIST=""
 
+  out=$(opkg list-upgradable 2>&1)
+  printf '%s\n' "$out" >>"$LOG_FILE"
+  [ "$DEBUG" -eq 1 ] && [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
 
-
-###### CREATING EMAILS
-
-# prints an email report in html format
-print_html_email() {
-    echo "$(email_subject)""$(print_html_mime)""$(print_html_header)""$(print_html_table)""$(print_html_timestamp)"
-}
-
-# prints an email report in txt format
-print_txt_email() {
-    #echo "$(email_subject)"$'\n\n'"$(print_banner)"$'\n\n'"Report for: $DEVICE_NAME"$'\n\n'"$1"$'\n\n'"Generated on: $TIMESTAMP"
-    echo "$(email_subject)"$'\n\n'"$(print_banner)"$'\n\n'"$(print_info_txt)"$'\n\n'"$1"$'\n\n'"Generated on: $TIMESTAMP"
-}
-
-# prints the packages html table
-print_html_table() {
-    echo '<br>'
-    is_empty "$PACKS" && { echo '<br><br><h3 style="'"$HTML_FONT"' font-size:13pt; font-weight:bold">No packages to install.</h3>' ; return $TRUE ; }
-    local td_padding='padding-left:8px;padding-right:10px;padding-top:12px;padding-bottom:12px;'
-    local td_open='<td style=\"'"$td_padding"'\">'
-    local th_open='<th style="'"$td_padding"'">'
-    echo '<table border="1" width="600px" cellpadding="0" cellspacing="0" style="border-collapse:collapse; '"$HTML_FONT"' font-size:10pt">'
-    echo '<tr style="background-color:#2f3263; color:#EEE;" align="left" margin=0 padding=0>'$'\n\t'"$th_open"'#</th>'$'\n\t'"$th_open"'Pack</th>'$'\n\t'"$th_open"'Current</th>'$'\n\t'"$th_open"'Update</th>'$'\n''</tr>'
-    # most of the table is generated using awk
-    echo -ne "$PACKS" | \
-awk 'BEGIN{ i=1; l=""; } { if (i % 2) l=""; else l=" style=\"background-color:#dedfe8;\""; printf "<tr margin=0 padding=0 align=\"left\"%s>\n\t'"$td_open"'%s</td>\n\t'"$td_open"'%s</td>\n\t'"$td_open"'%s</td>\n\t'"$td_open"'%s</td>\n</tr>\n", l, i++, $1, $3, $5 }'
-    echo '</table>'
-    return $TRUE
-}
-
-# prints html email info
-print_html_header() {
-    echo $'\n\n''<h2 style="'"$HTML_FONT"' font-size:14pt; margin-top:1.5em; font-weight:bold">'"$(print_banner 'nopadding')"'</h2>'
-    echo '<table border="1" width="600px" cellpadding="6pt" cellspacing="0" style="border-collapse:collapse;'"$HTML_FONT"' font-size:11pt">'
-    
-    echo '<tr><td style="font-weight:bold">Device Name</td><td>'"$DEVICE_NAME"'</td></tr>'
-    is_not_empty "$DISTRIB_DESCRIPTION" && echo '<tr><td style="font-weight:bold">Description</td><td>'"$DISTRIB_DESCRIPTION"'</td></tr>'
-    is_not_empty "$DISTRIB_TARGET" && echo '<tr><td style="font-weight:bold">Target</td><td>'"$DISTRIB_TARGET"'</td></tr>'
-    is_not_empty "$DISTRIB_ARCH" && echo '<tr><td style="font-weight:bold">Arch</td><td>'"$DISTRIB_ARCH"'</td></tr>'
-    echo '<tr><td style="font-weight:bold">Updates Count</td><td>'"$PACKS_COUNT"'</td></tr>'
-    echo '</table>'
-}
-
-# prints html email mime type and format
-print_html_mime() {
-    echo $'\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8'
-}
-
-# prints html email info footer
-print_html_timestamp() {
-    echo $'\n''<h4 style="'"$HTML_FONT"'">'"Generated on: $TIMESTAMP by "'<a href="https://github.com/tavinus/opkg-upgrade">opkg-upgrade</a></h4>'$'\n'
-}
-
-# prints the email subject
-email_subject() {
-    echo "Subject: opkg-upgrade report - $TIMESTAMP"
-}
-
-
-
-###### UPGRADING
-
-# asks the user to confirm the upgrade
-confirm_upgrade() {
-    read -p $'\nProceed with upgrade? (Y/y to proceed) ' -n 1 -r
-    echo $'\n'
-    if [[ "$REPLY" = Y || "$REPLY" = y ]]; then
-        return $TRUE
-    fi
-    return $FALSE
-}
-
-# run the upgrade
-do_upgrade() {
-    local current=0
-    message_starts $'Upgrading packages\n\n'
-
-    for package in $PACKS_NAMES; do
-        current=$((current + 1))
-        echo -ne "[$current/$PACKS_COUNT] Upgrading $package..."
-        "$OPKGBIN" install "$package" >/dev/null 2>&1
-        ret=$?
-        if [ $ret -ne 0 ]; then
-            echo "Error upgrading $package"
-            return $ret
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in
+      "Not selecting "*)
+        # Not selecting <name> <ver> as installing it would break existing dependencies.
+        tmp=${line#Not selecting }
+        tmp=${tmp%% as *}
+        pname=${tmp% *}
+        pver=${tmp##* }
+        pname=$(trim_space "$pname"); pver=$(trim_space "$pver")
+        append_nl SKIPPED_LIST "${pname}|${pver}|dependency_conflict"
+        log_warn "Skipping $pname ($pver): would break dependencies."
+        emit_jsonl event=skip package="$pname" new="$pver" reason=dependency_conflict
+        continue
+        ;;
+      "Not downgrading "*)
+        # Not downgrading package <name> on root from <from_ver> to <to_ver>.
+        tmp=${line#Not downgrading package }
+        pname=${tmp%% on root*}
+        pname=$(trim_space "$pname")
+        from_ver="installed"
+        to_ver="repository"
+        if printf '%s' "$line" | grep -q " from .* to "; then
+          from_ver=$(printf '%s' "$line" | sed -n 's/.*from \([^ ]*\) to.*/\1/p')
+          to_ver=$(printf '%s' "$line" | sed -n 's/.*to \([^ ]*\)\.$/\1/p')
         fi
-        echo "Done."
-    done
+        if [ "$ALLOW_DOWNGRADES" -eq 1 ]; then
+          append_nl UPGR_LIST "${pname}|${from_ver}|${to_ver}"
+          log_info "Allowing downgrade: $pname (${from_ver} -> ${to_ver})"
+          emit_jsonl event=queue package="$pname" old="$from_ver" new="$to_ver" mode=downgrade
+        else
+          append_nl SKIPPED_LIST "${pname}|${to_ver}|downgrade_prevented"
+          log_warn "Skipping $pname: downgrade prevented (${from_ver} -> ${to_ver})"
+          emit_jsonl event=skip package="$pname" new="$to_ver" reason=downgrade_prevented
+        fi
+        continue
+        ;;
+      "Collected errors:"*|"Multiple packages providing "*|"WARNING:"*|"ERROR:"*)
+        log_warn "$line"
+        continue
+        ;;
+      *)
+        case "$line" in
+          *" - "*)
+            pkg=${line%% -*}
+            rest=${line#* - }
+            old=${rest%% -*}
+            new=${rest#* - }
+            set -- $old; old=$1
+            set -- $new; new=$1
+            pkg=$(trim_space "$pkg"); old=$(trim_space "$old"); new=$(trim_space "$new")
+            [ -z "$pkg" ] && { log_dbg "Ignoring unparsable line: $line"; continue; }
+            case "$pkg" in
+              kernel|kmod-*)
+                if [ "$SKIP_KMOD" -eq 1 ]; then
+                  append_nl SKIPPED_LIST "${pkg}|${new}|kernel_module"
+                  log_warn "Skipping $pkg: kernel/kmod auto-upgrades disabled"
+                  emit_jsonl event=skip package="$pkg" new="$new" reason=kernel_module
+                  continue
+                fi
+              ;;
+            esac
+            append_nl UPGR_LIST "${pkg}|${old}|${new}"
+            ;;
+          *)
+            log_dbg "Ignoring line (no fields): $line"
+            ;;
+        esac
+        ;;
+    esac
+  done <<EOF
+$out
+EOF
+  return 0
+}
 
-    message_ends $'\nUpgrade finished\n'
-    echo $'Please check for config file conflicts!\n'
+do_upgrade_one() {
+  pkg=$1; old=$2; new=$3
+  log_info "Upgrading: $pkg ($old -> $new)"
+  emit_jsonl event=start package="$pkg" old="$old" new="$new"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log_info "[dry-run] Would upgrade $pkg"
+    append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
+    emit_jsonl event=finish package="$pkg" status=dryrun
     return 0
+  fi
+
+  backup_package "$pkg"
+
+  cmd="upgrade"
+  out=$(opkg $cmd "$pkg" 2>&1)
+  rc=$?
+  printf '%s\n' "$out" >>"$LOG_FILE"
+  [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+
+  if [ $rc -eq 0 ]; then
+    log_info "OK: $pkg"
+    append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
+    emit_jsonl event=finish package="$pkg" status=ok
+    return 0
+  fi
+
+  case "$out" in
+    *"Not downgrading "*|*"forbidden downgrade"*)
+      if [ "$ALLOW_DOWNGRADES" -eq 1 ]; then
+        log_warn "Retry with --force-downgrade for $pkg"
+        out2=$(opkg install --force-downgrade "$pkg" 2>&1)
+        rc2=$?
+        printf '%s\n' "$out2" >>"$LOG_FILE"
+        [ "$QUIET" -eq 0 ] && printf '%s\n' "$out2"
+        if [ $rc2 -eq 0 ]; then
+          log_info "OK (forced downgrade): $pkg"
+          append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
+          emit_jsonl event=finish package="$pkg" status=ok_downgrade
+          return 0
+        fi
+        out=$out2; rc=$rc2
+      fi
+      ;;
+  esac
+
+  reason="failed"
+  case "$out" in
+    *"Not selecting "*)
+      reason="dependency_conflict" ;;
+    *"No space left on device"*)
+      reason="no_space" ;;
+    *"cannot install"*)
+      reason="cannot_install" ;;
+    *"not installed"*)
+      reason="not_installed" ;;
+    *"forbidden downgrade"*)
+      reason="downgrade_prevented" ;;
+  esac
+
+  log_err "FAILED: $pkg ($reason)"
+  append_nl FAILED_LIST "${pkg}|${old}|${new}|${reason}"
+  emit_jsonl event=finish package="$pkg" status=fail reason="$reason"
+  return 1
 }
 
+perform_upgrades() {
+  count=0
+  fail_count=0
 
-###### SELF INSTALL
+  if [ "$BACKUP_ENABLED" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+    start_transaction || log_warn "Failed to start transaction"
+  fi
 
-# Locates and copies itself to target location and make it executable
-self_install() {
-    print_banner
-    is_empty "$1" || OPKGUP_INSTALL_DIR="$1"
-    echo "Current Location: $OPKGUP_LOCATION"
-    echo "      Target Dir: $OPKGUP_INSTALL_DIR"
-    if ! is_dir "$OPKGUP_INSTALL_DIR"; then
-        print_error $'\n'"Error! Target directory not found!"
-        print_error " -> $OPKGUP_INSTALL_DIR"
-        exit 40
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    pkg=${line%%|*}
+    rest=${line#*|}
+    old=${rest%%|*}
+    new=${rest##*|}
+    if do_upgrade_one "$pkg" "$old" "$new"; then
+      :
+    else
+      fail_count=$((fail_count + 1))
+      if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+        printf "Package %s failed. Continue? [y/N] " "$pkg"
+        read -r a
+        case "$a" in
+          y|Y|yes|YES) ;;
+          *)
+            log_info "Aborted by user after failure."
+            rollback_transaction
+            exit 1
+            ;;
+        esac
+      fi
     fi
-    local t="$OPKGUP_INSTALL_DIR/opkg-upgrade"
-    local status="$(cp "$OPKGUP_LOCATION" "$t" 2>&1)"
-    #echo "status: $status"
-    if is_not_empty "$status"; then
-        print_error "  Could not copy: $t"
-        print_error $'\n'"Error: $status"
-        exit 33
+    count=$((count + 1))
+  done <<EOF
+$UPGR_LIST
+EOF
+
+  if [ "$fail_count" -eq 0 ]; then
+    commit_transaction
+  else
+    log_warn "Some upgrades failed, keeping backups under $BACKUP_DIR"
+  fi
+
+  log_dbg "Processed $count candidate(s), $fail_count failed."
+}
+
+###############################################################################
+# JSON summary
+###############################################################################
+
+print_json_summary() {
+  printf '{'
+  printf '"upgraded":['
+  first=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; new=${rest##*|}
+    if [ $first -eq 0 ]; then printf ','; fi
+    printf '{"name":"%s","from":"%s","to":"%s"}' "$pkg" "$old" "$new"
+    first=0
+  done <<EOF
+$UPGRADED_LIST
+EOF
+  printf '],'
+
+  printf '"failed":['
+  first=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; rest=${rest#*|}; new=${rest%%|*}; reason=${rest##*|}
+    if [ $first -eq 0 ]; then printf ','; fi
+    printf '{"name":"%s","from":"%s","to":"%s","reason":"%s"}' "$pkg" "$old" "$new" "$reason"
+    first=0
+  done <<EOF
+$FAILED_LIST
+EOF
+  printf '],'
+
+  printf '"skipped":['
+  first=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
+    if [ $first -eq 0 ]; then printf ','; fi
+    printf '{"name":"%s","to":"%s","reason":"%s"}' "$pkg" "$new" "$reason"
+    first=0
+  done <<EOF
+$SKIPPED_LIST
+EOF
+  printf '],'
+
+  ucnt=0; fcnt=0; scnt=0
+  [ -n "$UPGRADED_LIST" ] && ucnt=$(printf '%s\n' "$UPGRADED_LIST" | wc -l | awk '{print $1}')
+  [ -n "$FAILED_LIST" ]   && fcnt=$(printf '%s\n' "$FAILED_LIST"   | wc -l | awk '{print $1}')
+  [ -n "$SKIPPED_LIST" ]  && scnt=$(printf '%s\n' "$SKIPPED_LIST"  | wc -l | awk '{print $1}')
+  printf '"summary":{"upgraded":%s,"failed":%s,"skipped":%s},' "$ucnt" "$fcnt" "$scnt"
+
+  if [ -n "$TRANSACTION_ID" ]; then
+    printf '"transaction":{"id":"%s","backup_dir":"%s"},' "$TRANSACTION_ID" "$BACKUP_DIR"
+  fi
+
+  host=$(uname -n 2>/dev/null || echo unknown)
+  printf '"meta":{"host":"%s","script":"%s","version":"%s"}' "$host" "$SCRIPT_NAME" "$SCRIPT_VERSION"
+  printf '}\n'
+}
+
+###############################################################################
+# CLI
+###############################################################################
+
+print_usage() {
+  cat <<EOF
+$SCRIPT_NAME v$SCRIPT_VERSION - Robust opkg upgrader with backup/rollback
+
+Usage: $SCRIPT_NAME [options]
+  -y, --yes               Non-interactive (assume yes)
+  -n, --dry-run           Do not change anything; show what would be done
+  -q, --quiet             Suppress console output (still logs to file)
+  -d, --debug             Verbose debug logging
+  -j, --json              Print JSON summary at the end
+      --jsonl             Print JSON events (one per line) during run
+      --no-backup         Disable config backups
+      --keep-backups      Keep backups after successful upgrade
+      --allow-downgrades  Allow package downgrades
+      --allow-kmods       Allow kernel/kmod auto-upgrades (dangerous)
+      --log-file F        Use alternate log file (default: $LOG_FILE)
+      --backup-dir D      Backup directory (default: $BACKUP_DIR)
+      --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
+      --min-mem  KB       Minimum MemAvailable (default: $MIN_FREE_MEMORY_KB)
+  -h, --help              Show this help
+EOF
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes) ASSUME_YES=1; shift ;;
+      -n|--dry-run) DRY_RUN=1; shift ;;
+      -q|--quiet) QUIET=1; shift ;;
+      -d|--debug) DEBUG=1; shift ;;
+      -j|--json) JSON_SUMMARY=1; shift ;;
+      --jsonl) JSONL_STREAM=1; shift ;;
+      --no-backup) BACKUP_ENABLED=0; shift ;;
+      --keep-backups) KEEP_BACKUPS=1; shift ;;
+      --allow-downgrades) ALLOW_DOWNGRADES=1; shift ;;
+      --allow-kmods) SKIP_KMOD=0; shift ;;
+      --log-file) LOG_FILE="$2"; shift 2 ;;
+      --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+      --min-disk) MIN_FREE_SPACE_KB="$2"; shift 2 ;;
+      --min-mem) MIN_FREE_MEMORY_KB="$2"; shift 2 ;;
+      -h|--help) print_usage; exit 0 ;;
+      *) log_err "Unknown option: $1"; print_usage; exit 1 ;;
+    esac
+  done
+}
+
+confirm_or_exit() {
+  [ "$ASSUME_YES" -eq 1 ] && return 0
+  if [ -t 0 ]; then
+    printf "Proceed with upgrade? [y/N] "
+    read -r a
+    case "$a" in
+      y|Y|yes|YES) return 0 ;;
+      *) log_info "Aborted by user."; exit 0 ;;
+    esac
+  else
+    log_err "Non-interactive session without --yes. Aborting."
+    exit 1
+  fi
+}
+
+cleanup() {
+  if [ "$TRANSACTION_ACTIVE" -eq 1 ]; then
+    log_warn "Script interrupted, transaction not committed"
+  fi
+  release_lock
+}
+trap 'cleanup; exit 1' INT TERM
+trap 'cleanup' EXIT
+
+###############################################################################
+# Main
+###############################################################################
+
+main() {
+  parse_args "$@"
+
+  log_info "===== $SCRIPT_NAME v$SCRIPT_VERSION start ====="
+  [ "$BACKUP_ENABLED" -eq 1 ] && log_info "Backups enabled (dir: $BACKUP_DIR)"
+  [ "$ALLOW_DOWNGRADES" -eq 1 ] && log_warn "Downgrades allowed"
+  [ "$SKIP_KMOD" -eq 1 ] && log_info "Kernel/kmod auto-upgrades are disabled (use --allow-kmods to enable)"
+
+  acquire_lock
+  ensure_root
+  check_binaries
+  check_resources
+  check_network
+  opkg_update
+  parse_list_upgradable
+
+  cand=0; skipcnt=0
+  [ -n "$UPGR_LIST" ] && cand=$(printf '%s\n' "$UPGR_LIST" | wc -l | awk '{print $1}')
+  [ -n "$SKIPPED_LIST" ] && skipcnt=$(printf '%s\n' "$SKIPPED_LIST" | wc -l | awk '{print $1}')
+  if [ "$cand" -eq 0 ]; then
+    log_info "System is up-to-date."
+    if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi
+    exit 0
+  fi
+
+  log_info "Upgradable packages: $cand (skipped upfront: $skipcnt)"
+  if [ "$QUIET" -eq 0 ]; then
+    printf 'Packages to upgrade:\n'
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; new=${rest##*|}
+      printf '  - %s: %s -> %s\n' "$pkg" "$old" "$new"
+    done <<EOF
+$UPGR_LIST
+EOF
+    if [ -n "$SKIPPED_LIST" ]; then
+      printf 'Skipped (pre-check):\n'
+      while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
+        printf '  - %s: -> %s (%s)\n' "$pkg" "$new" "$reason"
+      done <<EOF
+$SKIPPED_LIST
+EOF
     fi
-    echo "    Installed to: $t"
-    chmod +x "$t" 2>/dev/null
-    [ $? -eq 0 ] && status="OK" || status="Fail"
-    echo "chmod executable: $status"
-    echo $'\nInstalled with success, bye!\n'
-    exit $?
-}
+  fi
 
+  [ "$DRY_RUN" -eq 1 ] || confirm_or_exit
+  perform_upgrades
 
+  ucnt=0; fcnt=0
+  [ -n "$UPGRADED_LIST" ] && ucnt=$(printf '%s\n' "$UPGRADED_LIST" | wc -l | awk '{print $1}')
+  [ -n "$FAILED_LIST" ]   && fcnt=$(printf '%s\n' "$FAILED_LIST"   | wc -l | awk '{print $1}')
+  log_info "Done: upgraded=$ucnt failed=$fcnt skipped=$skipcnt"
 
-###### VALIDATORS
-
-# returns $TRUE if we have a valid e-mail address, $FALSE otherwise
-is_valid_email() {
-    is_empty "$1" && return $FALSE
-    local f=$(echo "$1" | grep -E -o "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,6}$")
-    is_empty "$f" && return $FALSE
-    return $TRUE
-}
-
-# check if email is valid or break execution
-validate_email() {
-    if ! is_valid_email "$1"; then
-        print_banner 'error'
-        print_error "Error! You need to specify a valid target e-mail address!"
-        print_error "Invalid address -> $1"
-        exit 30
+  opkg list-changed-conffiles >/tmp/opkg-changed.$$ 2>/dev/null || true
+  if [ -s /tmp/opkg-changed.$$ ]; then
+    log_warn "Changed config files detected (manual merge may be required):"
+    if [ "$QUIET" -eq 0 ]; then
+      cat /tmp/opkg-changed.$$
     fi
+  fi
+  rm -f /tmp/opkg-changed.$$ 2>/dev/null
+
+  if [ "$JSON_SUMMARY" -eq 1 ]; then
+    print_json_summary
+  fi
+
+  log_info "===== $SCRIPT_NAME end ====="
+  exit 0
 }
 
-# returns $TRUE if it is a valid file, $FALSE otherwise
-is_file() {
-    [ -f "$1" ] && return $TRUE
-    return $FALSE
-}
-
-# returns $TRUE if it is a valid folder, $FALSE otherwise
-is_dir() {
-    [ -d "$1" ] && return $TRUE
-    return $FALSE
-}
-
-# Returns $TRUE if the file exists and is executable, $FALSE otherwise
-is_executable() {
-    [ -f "$1" ] && [ -x "$1" ] && return $TRUE
-    return $FALSE
-}
-
-# returns $TRUE for an empty var, $FALSE otherwise
-is_empty() {
-    [ -z "$1" ] && return $TRUE
-    return $FALSE
-}
-
-# returns $FALSE for an empty var, $TRUE otherwise
-is_not_empty() {
-    [ -z "$1" ] && return $FALSE
-    return $TRUE
-}
-
-# returns $TRUE if $PACKS is not empty
-opkg_has_update() {
-    is_empty "$PACKS" && return $FALSE
-    return $TRUE
-}
-
-# returns $TRUE if $DISTRIB_RELEASE equals SNAPSHOT
-is_snapshot() {
-    [ "$DISTRIB_RELEASE" = "SNAPSHOT" ] && return $TRUE
-    return $FALSE
-}
-
-
-
-
-###### OPERATION FLAGS
-
-# returns $TRUE if we should use the HTML format, $FALSE for TXT format
-is_html_email() {
-    return $HTML_FORMAT
-}
-
-# returns $TRUE if we are running in quiet mode, $FALSE otherwise
-is_quiet() {
-    return $QUIET_MODE
-}
-
-# returns $TRUE if we should update the package listings, $FALSE otherwise
-should_run_update() {
-    return $CHECK_UPDATES_FLAG
-}
-
-# return $TRUE if we should ask the user before upgrading, $FALSE otherwise
-no_confirm() {
-    return $FORCE_FLAG
-}
-
-# returns $TRUE if we should just check for updates and exit, $FALSE otherwise
-just_check() {
-    return $JUST_CHECK_FLAG
-}
-
-# returns $TRUE if we should just print the list and exit, $FALSE otherwise
-just_print() {
-    return $JUST_PRINT_FLAG
-}
-
-# returns $TRUE if we should send email with ssmtp, $FALSE otherwise
-should_send_ssmtp() {
-    return $SSMTP_SEND_FLAG
-}
-
-# returns $TRUE if we should send email with msmtp, $FALSE otherwise
-should_send_msmtp() {
-    return $MSMTP_SEND_FLAG
-}
-
-# returns $TRUE if we should send the e-mail even if there is no updates, $FALSE otherwise
-should_always_send() {
-    return $ALWAYS_SEND_FLAG
-}
-
-# returns $TRUE if we should just print the html report and exit, $FALSE otherwise
-just_print_html() {
-    return $JUST_PRINT_HTML_FLAG
-}
-
-
-
-###### SSMTP functions
-
-# Finds and checks for ssmtp executable, returns $TRUE if found, $FALSE otherwise
-find_ssmtp() {
-    is_executable "$SSMTPBIN" && return $TRUE
-    SSMTPBIN='/usr/sbin/ssmtp'
-    is_executable "$SSMTPBIN" && return $TRUE
-    return $FALSE
-}
-
-# Checks for ssmtp program, validates the target email and sets globals for emails
-ssmtp_check() {
-    if ! find_ssmtp; then
-        print_banner 'error'
-        print_error "Error! Could not find or run the SSMTP executable, make sure it is installed!"
-        exit 33
-    fi
-    validate_email "$1"
-    SSMTP_SEND_FLAG=$TRUE
-    SEND_TO="$1"
-    QUIET_MODE=$TRUE
-}
-
-
-###### MSMTP functions
-
-# Finds and checks for msmtp executable, returns $TRUE if found, $FALSE otherwise
-find_msmtp() {
-    is_executable "$MSMTPBIN" && return $TRUE
-    MSMTPBIN='/usr/sbin/msmtp'
-    is_executable "$MSMTPBIN" && return $TRUE
-    return $FALSE
-}
-
-# Checks for msmtp program, validates the target email and sets globals for emails
-msmtp_check() {
-    if ! find_msmtp; then
-        print_banner 'error'
-        print_error "Error! Could not find or run the MSMTP executable, make sure it is installed!"
-        exit 34
-    fi
-    validate_email "$1"
-    MSMTP_SEND_FLAG=$TRUE
-    SEND_TO="$1"
-    QUIET_MODE=$TRUE
-}
-
-
-
-
-
-###### START EXECUTION
-
-get_options "$@"
-main
-
-exit 20 # should never get here
+main "$@"
