@@ -16,8 +16,8 @@
 #############################################################################################
 
 VERSION_MAJOR=0
-VERSION_MINOR=5
-VERSION_PATCH=0
+VERSION_MINOR=4
+VERSION_PATCH=1.11
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -41,6 +41,11 @@ BACKUP_ENABLED=1
 KEEP_BACKUPS=0
 ALLOW_DOWNGRADES=0
 SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
+
+
+FALLBACK_NET=0            # enable soft network remediation for feeds
+FALLBACK_HOSTS=0          # allow writing to /etc/hosts when a resolvable IP is found
+HOSTS_BACKUP_DONE=0       # internal guard to only backup /etc/hosts once
 
 # Collected state
 UPGR_LIST=""         # newline-separated "name|old|new"
@@ -113,17 +118,22 @@ emit_jsonl() {
 }
 
 append_nl() {
-  # Append a line to a variable as newline-separated list (safe for BusyBox/POSIX)
   var="$1"
   line="$2"
-  eval "cur=\${$var}"
-  if [ -z "$cur" ]; then
-    # Set initial value (no newline)
-    eval "$var=\$(printf '%s' \"\$line\")"
-  else
-    # Append with newline without breaking eval into multiple commands
-    eval "$var=\$(printf '%s\n%s' \"\$cur\" \"\$line\")"
-  fi
+  case "$var" in
+    UPGR_LIST|SKIPPED_LIST|UPGRADED_LIST|FAILED_LIST|BACKED_UP_LIST)
+      eval "cur=\${$var}"
+      if [ -z "$cur" ]; then
+        eval "$var=\$(printf '%s' \"$line\")"
+      else
+        eval "$var=\$(printf '%s\n%s' \"$cur\" \"$line\")"
+      fi
+      ;;
+    *)
+      log_err "Invalid variable name in append_nl: $var"
+      return 1
+      ;;
+  esac
 }
 
 trim_space() {
@@ -284,6 +294,208 @@ check_network() {
   fi
 }
 
+
+
+###############################################################################
+# Feed URL inspection + DNS/HTTP fallback
+###############################################################################
+
+
+list_feed_urls() {
+  files=""
+  [ -d /etc/opkg ] && files="$files /etc/opkg/*.conf"
+  [ -f /etc/opkg.conf ] && files="$files /etc/opkg.conf"
+  [ -z "$files" ] && return 0
+  # shellcheck disable=SC2086
+  awk '
+    /^[[:space:]]*#/ { next }
+    $1 ~ /^src/ {
+      # formats: src <name> <url>  OR  src/gz <name> <url>
+      url=$3
+      if (url ~ /^https?:\/\//) print url
+    }
+  ' $files 2>/dev/null | sort -u
+}
+
+http_head_ok() {
+  u=$1
+  if have_cmd curl; then
+    CURL_CA_BUNDLE='' curl -Is --connect-timeout 5 --max-time 10 "$u" >/dev/null 2>&1
+    return $?
+  fi
+  if have_cmd wget; then
+    wget --spider -T 10 -q "$u" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
+resolve_host_ip() {
+  h=$1
+  if have_cmd getent; then
+    ip=$(getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}')
+    [ -n "$ip" ] && { printf '%s
+' "$ip"; return 0; }
+  fi
+  if have_cmd ping; then
+    ip=$(ping -n -c1 -w2 "$h" 2>/dev/null | head -n1 | cut -d '(' -f2 | cut -d ')' -f1)
+    [ -n "$ip" ] && { printf '%s
+' "$ip"; return 0; }
+  fi
+  return 1
+}
+
+validate_ipv4() {
+  ip=$1
+  case "$ip" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  octets=0
+  IFS='.'
+  for octet in $ip; do
+    octets=$((octets + 1))
+    [ "$octets" -gt 4 ] && return 1
+    [ -z "$octet" ] && return 1
+    [ "$octet" -gt 255 ] && return 1
+    [ "$octet" -lt 0 ] && return 1
+  done
+  [ "$octets" -eq 4 ]
+}
+
+ensure_hosts_entry() {
+  ip=$1
+  h=$2
+  hosts=/etc/hosts
+
+  if ! validate_ipv4 "$ip"; then
+    log_warn "Invalid IPv4 address: $ip"
+    return 1
+  fi
+
+  if [ ! -w "$hosts" ]; then
+    log_warn "Cannot write $hosts (no permission)."
+    return 1
+  fi
+
+  if ! grep -Eq "^[[:space:]]*$ip[[:space:]]+$h([[:space:]]|$)" "$hosts"; then
+    if [ $HOSTS_BACKUP_DONE -eq 0 ]; then
+      cp -f "$hosts" "${hosts}.opkg-upgrade.bak" 2>/dev/null && HOSTS_BACKUP_DONE=1
+      [ $HOSTS_BACKUP_DONE -eq 1 ] && log_info "Backed up $hosts to ${hosts}.opkg-upgrade.bak"
+    fi
+    printf '%s	%s
+' "$ip" "$h" >>"$hosts"
+    log_warn "Added hosts entry: $ip $h"
+    emit_jsonl event=hosts_added host="$h" ip="$ip"
+  fi
+  return 0
+}
+
+check_feeds_network() {
+  feeds=$(list_feed_urls)
+  [ -z "$feeds" ] && { log_info "No feed URLs found in /etc/opkg"; return 0; }
+
+  failed=0
+  fixed=0
+
+  OLD_IFS=$IFS
+  IFS='
+'
+  for url in $feeds; do
+    IFS=$OLD_IFS
+    [ -n "$url" ] || continue
+    scheme=${url%%://*}
+    rest=${url#*://}
+    host=${rest%%/*}
+    path=${rest#*/}
+    [ "$path" = "$rest" ] && path=""
+
+    case "$host" in
+      *:*) host_only=${host%%:*}; host_port=${host##*:} ;;
+      *)   host_only=$host; host_port="";;
+    esac
+
+    log_info "Probing feed: $url"
+    if http_head_ok "$url"; then
+      log_info "Feed reachable: $host"
+      continue
+    fi
+
+    log_warn "Feed NOT reachable: $url"
+    failed=$((failed+1))
+
+    if [ "$FALLBACK_NET" -ne 1 ]; then
+      log_warn "Fallback disabled (--fallback not set); will abort before upgrade."
+      continue
+    fi
+
+    ip=$(resolve_host_ip "$host_only" || true)
+    if [ -n "$ip" ]; then
+      log_warn "Host $host_only resolved via ping/getent to $ip"
+      emit_jsonl event=host_resolved host="$host_only" ip="$ip" method=fallback
+
+      # Secondary reachability test via IP, same port/path
+      if [ -n "$host_port" ]; then
+        test_url="$scheme://$ip:$host_port/$path"
+      else
+        test_url="$scheme://$ip/$path"
+      fi
+      if http_head_ok "$test_url"; then
+        log_info "Feed reachable via IP: $test_url"
+      else
+        log_warn "IP reachability test failed: $test_url"
+      fi
+
+      if [ "$FALLBACK_HOSTS" -eq 1 ]; then
+        if ensure_hosts_entry "$ip" "$host_only"; then
+          if http_head_ok "$url"; then
+            log_info "Success after /etc/hosts remediation for $host_only"
+            fixed=$((fixed+1))
+          else
+            log_warn "Still unreachable after /etc/hosts remediation: $url"
+          fi
+        else
+          log_warn "Could not add /etc/hosts entry for $host_only"
+        fi
+      else
+        log_warn "Skipping /etc/hosts write (enable with --fallback-hosts). Try: echo \"$ip $host_only\" >> /etc/hosts"
+      fi
+    else
+      log_warn "Unable to resolve $host_only via ping/getent (no IP)."
+    fi
+  done
+  IFS=$OLD_IFS
+
+  if [ "$failed" -gt 0 ]; then
+    if [ "$FALLBACK_NET" -eq 1 ] && [ "$fixed" -gt 0 ]; then
+      log_info "Re-checking feeds after remediation…"
+      all_ok=1
+      OLD_IFS=$IFS
+      IFS='
+'
+      for url2 in $feeds; do
+        IFS=$OLD_IFS
+        [ -z "$url2" ] && continue
+        if ! http_head_ok "$url2"; then
+          all_ok=0
+          break
+        fi
+      done
+      IFS=$OLD_IFS
+      if [ $all_ok -eq 1 ]; then
+        log_info "All feeds reachable after remediation."
+        return 0
+      fi
+    fi
+
+    log_err "One or more feeds remain unreachable. Aborting to avoid a broken state."
+    log_warn "Hints: check DNS (resolv.conf/dnsmasq/router), firewall, or add a static hosts entry."
+    log_warn "You can allow automatic remediation with: --fallback --fallback-hosts"
+    exit 3
+  fi
+
+  return 0
+}
+
 ###############################################################################
 # opkg operations
 ###############################################################################
@@ -356,8 +568,8 @@ parse_list_upgradable() {
             rest=${line#* - }
             old=${rest%% -*}
             new=${rest#* - }
-            set -- $old; old=$1
-            set -- $new; new=$1
+            old=$(printf '%s' "$old" | awk '{print $1}')
+            new=$(printf '%s' "$new" | awk '{print $1}')
             pkg=$(trim_space "$pkg"); old=$(trim_space "$old"); new=$(trim_space "$new")
             [ -z "$pkg" ] && { log_dbg "Ignoring unparsable line: $line"; continue; }
             case "$pkg" in
@@ -578,6 +790,8 @@ Usage: $SCRIPT_NAME [options]
       --backup-dir D      Backup directory (default: $BACKUP_DIR)
       --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
       --min-mem  KB       Minimum MemAvailable (default: $MIN_FREE_MEMORY_KB)
+      --fallback           Enable network remediation (probe feeds, attempt IP resolution)
+      --fallback-hosts     Additionally allow adding entries to /etc/hosts (with backup)
   -h, --help              Show this help
 EOF
 }
@@ -595,6 +809,8 @@ parse_args() {
       --keep-backups) KEEP_BACKUPS=1; shift ;;
       --allow-downgrades) ALLOW_DOWNGRADES=1; shift ;;
       --allow-kmods) SKIP_KMOD=0; shift ;;
+      --fallback) FALLBACK_NET=1; shift ;;
+      --fallback-hosts) FALLBACK_NET=1; FALLBACK_HOSTS=1; shift ;;
       --log-file) LOG_FILE="$2"; shift 2 ;;
       --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
       --min-disk) MIN_FREE_SPACE_KB="$2"; shift 2 ;;
@@ -646,6 +862,7 @@ main() {
   check_binaries
   check_resources
   check_network
+  check_feeds_network
   opkg_update
   parse_list_upgradable
 

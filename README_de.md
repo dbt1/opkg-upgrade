@@ -11,7 +11,7 @@ Ein robuster **opkg**-Upgrader für Tuxbox-/OpenWrt-Systeme mit Backup-, Rollbac
 ## Herkunft & Zielsetzung
 
 **Fork von [tavinus/opkg-upgrade](https://github.com/tavinus/opkg-upgrade)** – erweitert und angepasst für Embedded-Systeme.  
-Diese Version basiert auf dem hervorragenden Originalskript von *tavinus* und weiteren Mitwirkenden. Vielen Dank an die ursprünglichen Entwickler!
+Diese Version basiert auf dem Originalskript von *tavinus* und weiteren Mitwirkenden. Vielen Dank an die ursprünglichen Entwickler!
 
 **Warum dieser Fork?**  
 Das Paket-Management in OpenWrt- und Tuxbox-Systemen leidet unter **grundlegenden Architekturproblemen** und **kritischen Ausfallrisiken**, die bei Upgrades regelmäßig zu Systemausfällen, unbenutzbaren Geräten oder Datenverlust führen können.  
@@ -19,7 +19,7 @@ Offizielle OpenWrt-Dokumentation bezeichnet `opkg upgrade` als „stark abgerate
 
 ---
 
-## Verbesserungen gegenüber dem Original
+## Verbesserungen und Vergleich gegenüber dem Original
 
 - **POSIX-/BusyBox-Kompatibilität** – keine Bashisms, 100 % `sh`-konform
 - **JSON- & JSONL-Ausgabe** – maschinenlesbar für WebUIs und Automatisierung
@@ -28,6 +28,26 @@ Offizielle OpenWrt-Dokumentation bezeichnet `opkg upgrade` als „stark abgerate
 - **Sicherheitsprüfungen** – Speicherplatz, RAM, Netzwerkverfügbarkeit, Locking
 - **Fehlerrobust** – erweiterte Behandlung von Abhängigkeits- und Speicherfehlern
 - **Optional** – Downgrades und Kernel-Updates freigebbar
+
+
+| Thema                | Original (tavinus/opkg-upgrade)     | Diese Fork (opkg-upgrade)                             | Hinweise                                    |
+| -------------------- | ----------------------------------- | ----------------------------------------------------- | ------------------------------------------- |
+| Shell-Kompatibilität | teils Bashisms, nicht strikt POSIX  | **100% POSIX/BusyBox-kompatibel** (ash)               | läuft auf Receivern/Routern ohne Bash       |
+| JSON/JSONL-Ausgabe   | –                                   | **ja** (`--json`, `--jsonl`)                          | ideal für GUIs/Automation                   |
+| Backups von Configs  | vereinzelt / manuell                | **automatisch pro Paket** (`/etc/*`)                  | tar ohne `-T` (BusyBox-freundlich)          |
+| Rollback             | –                                   | **Configs wiederherstellbar**                         | Transaktions-ID, Backups optional behaltbar |
+| Kernel/kmod-Umgang   | kann aktualisieren                  | **Standard: Skip** (aktivierbar mit `--allow-kmods`)  | schützt vor Boot-Problemen                  |
+| Downgrades           | uneinheitlich                       | **Standard: verhindert**, Option `--allow-downgrades` | erfasst „Not downgrading …“ im Parsing      |
+| Dependency-Konflikte | Parsing teils fehleranfällig        | **robustes Parsing** („Not selecting …“) + JSON/JSONL | keine Fake-Pakete durch Warnzeilen          |
+| Interaktivität       | Eingabe via stdin, teils fehlerhaft | **TTY-Check** + `--yes` für non-interactive           | blockiert nicht in CI/Daemon                |
+| Ressourcen-Checks    | –                                   | **Platz/RAM-Check** vor Start                         | sauberes Abbrechen statt Crash              |
+| Netzwerkprüfung      | –                                   | **Reachability-Check** (Ping, Host)                   | verhindert sinnlose Läufe                   |
+| Post-Run Hinweise    | –                                   | **`opkg list-changed-conffiles`** im Log              | zeigt Merge-Bedarf                          |
+| Logging              | farbige/ausführliche Ausgabe        | **log-freundlich, neutral**, RAM-Log (`/tmp`)         | gut für Parser                              |
+| Mail/Report          | integriert                          | **(entfernt)**, optional via Hook/GUI **geplant**     | reduziert Abhängigkeiten                    |
+| Hooks/Blacklists     | –                                   | **geplant**                                           | für feingranulare Policies                  |
+| Doku                 | README (engl.)                      | **README (de/en)** + Beispiele + TOC                  | inkl. mehrere Risiko-Hinweise               |
+
 
 ---
 
