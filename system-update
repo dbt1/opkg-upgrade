@@ -1,34 +1,42 @@
 #!/bin/sh
+# system-update: wrapper for opkg-upgrade.sh
+# Updates base packages first, then runs the full upgrader.
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+UPGRADER="${SCRIPT_DIR}/opkg-upgrade.sh"
+if [ ! -x "$UPGRADER" ]; then
+  UPGRADER=$(command -v opkg-upgrade.sh 2>/dev/null)
+fi
 
 check_status() {
-    if [ $1 != 0 ]; then
-        echo -e "\r\033[2K[\e[31mError\e[0m]\t$2 ...failed"
+    rc=$1; msg=$2
+    if [ "$rc" -ne 0 ]; then
+        printf '\r\033[2K[\033[31mError\033[0m]\t%s ...failed\n' "$msg"
         exit 1
     else
-        echo -e "\r\033[2K[\e[32mOK\e[0m]\t$2"
+        printf '\r\033[2K[\033[32mOK\033[0m]\t%s\n' "$msg"
     fi
 }
 
-# echo -ne "[ ] Updating source lists...\n"
-opkg update > /dev/null
-check_status $? "Updating source lists"
+# Update package lists
+opkg update > /dev/null 2>&1
+check_status $? "Updating package lists"
 
+# Check and update base packages first
 BASEINSTALL="systemd busybox coreutils"
 for B in $BASEINSTALL; do
-    echo -ne "\r\033[2K[..]\tChecking for updates for $B..."
+    printf '\r\033[2K[..]\tChecking for updates for %s...' "$B"
 
-    # Prüfe, ob ein Update für das Paket verfügbar ist
-    if opkg list-upgradable | grep -q "^$B "; then
-        echo -ne "\r\033[2K[..]\tUpdating $B..."
-        opkg install $B > /dev/null
+    if opkg list-upgradable 2>/dev/null | grep -q "^$B "; then
+        printf '\r\033[2K[..]\tUpdating %s...' "$B"
+        opkg install "$B" > /dev/null 2>&1
         check_status $? "Update for $B"
     else
-        echo -e "\r\033[2K[\e[33mSkip\e[0m]\tUpdating... No updates available for $B"
+        printf '\r\033[2K[\033[33mSkip\033[0m]\tNo updates available for %s\n' "$B"
     fi
 done
 
-echo -ne "\r\033[2K[..]\tUpdating system..."
-#opkg-upgrade.sh -f > /dev/null
-opkg-upgrade.sh -f
+# Run full system upgrade (--no-opkg-update: lists already refreshed above)
+printf '\r\033[2K[..]\tUpdating system...'
+"$UPGRADER" -y --no-opkg-update
 check_status $? "System update"
-
