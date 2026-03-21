@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.11
+VERSION_PATCH=1.12
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -41,7 +41,9 @@ BACKUP_ENABLED=1
 KEEP_BACKUPS=0
 ALLOW_DOWNGRADES=0
 SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
-
+SKIP_OPKG_UPDATE=0       # skip opkg update at start
+LIST_ONLY=0              # list upgradable and exit
+CHECK_ONLY=0             # silent check, exit 0=updates 1=none
 
 FALLBACK_NET=0            # enable soft network remediation for feeds
 FALLBACK_HOSTS=0          # allow writing to /etc/hosts when a resolvable IP is found
@@ -57,6 +59,29 @@ BACKED_UP_LIST=""    # newline-separated "name|backup_path"
 # Transaction state
 TRANSACTION_ID=""
 TRANSACTION_ACTIVE=0
+
+###############################################################################
+# System info (tuxbox / OpenWrt compatible)
+###############################################################################
+
+source_release() {
+  for f in /etc/os-release /etc/openwrt_release; do
+    if [ -f "$f" ]; then
+      . "$f"
+      break
+    fi
+  done
+  DEVICE_NAME=$(uname -n 2>/dev/null || echo "unknown")
+}
+
+print_sysinfo() {
+  printf "Device......: %s\n" "$DEVICE_NAME"
+  [ -n "$PRETTY_NAME" ]          && printf "System......: %s\n" "$PRETTY_NAME"
+  [ -n "$DISTRIB_DESCRIPTION" ]  && printf "Description.: %s\n" "$DISTRIB_DESCRIPTION"
+  [ -n "$DISTRIB_TARGET" ]       && printf "Target......: %s\n" "$DISTRIB_TARGET"
+  [ -n "$VERSION_ID" ]           && printf "Version.....: %s\n" "$VERSION_ID"
+  [ -n "$DISTRIB_ARCH" ]         && printf "Arch........: %s\n" "$DISTRIB_ARCH"
+}
 
 ###############################################################################
 # Utilities (no bashisms)
@@ -145,6 +170,28 @@ trim_space() {
 
 have_cmd() {
   command -v "$1" >/dev/null 2>&1
+}
+
+# Pretty-print upgrade list as ASCII table (ported from tavinus)
+# Input: pipe-separated lines "name|old|new"
+print_table() {
+  list=$1
+  [ -z "$list" ] && return 0
+  printf '%s\n' "$list" | awk -F'|' '
+function rep(c, n) { s=sprintf("%" n "s",""); gsub(/ /,c,s); return s }
+BEGIN { max[1]=7; max[2]=7; max[3]=7; j=0 }
+{
+  l[j,0]=$1; l[j,1]=$2; l[j,2]=$3; j++
+  for(i=1;i<=3;i++) if(length($i)>max[i]) max[i]=length($i)
+}
+function div() { printf "+-----+%s+%s+%s+\n", rep("-",max[1]+2), rep("-",max[2]+2), rep("-",max[3]+2) }
+function hdr() { printf "| %3s | %-" max[1] "s | %-" max[2] "s | %-" max[3] "s |\n", "#", "Package", "Current", "Update" }
+END {
+  div(); hdr(); div()
+  for(i=0;i<j;i++)
+    printf "| %3d | %-" max[1] "s | %-" max[2] "s | %-" max[3] "s |\n", i+1, l[i,0], l[i,1], l[i,2]
+  div()
+}'
 }
 
 ###############################################################################
@@ -776,13 +823,17 @@ print_usage() {
 $SCRIPT_NAME v$SCRIPT_VERSION - Robust opkg upgrader with backup/rollback
 
 Usage: $SCRIPT_NAME [options]
+  -V, --version           Show version and exit
   -y, --yes               Non-interactive (assume yes)
   -n, --dry-run           Do not change anything; show what would be done
+  -u, --upgrade-check     Check if upgrades are available (exit 0=yes, 1=no)
+  -l, --list-upgrades     List upgradable packages and exit
   -q, --quiet             Suppress console output (still logs to file)
   -d, --debug             Verbose debug logging
   -j, --json              Print JSON summary at the end
       --jsonl             Print JSON events (one per line) during run
       --no-backup         Disable config backups
+      --no-opkg-update    Skip opkg update at the beginning
       --keep-backups      Keep backups after successful upgrade
       --allow-downgrades  Allow package downgrades
       --allow-kmods       Allow kernel/kmod auto-upgrades (dangerous)
@@ -790,22 +841,32 @@ Usage: $SCRIPT_NAME [options]
       --backup-dir D      Backup directory (default: $BACKUP_DIR)
       --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
       --min-mem  KB       Minimum MemAvailable (default: $MIN_FREE_MEMORY_KB)
-      --fallback           Enable network remediation (probe feeds, attempt IP resolution)
-      --fallback-hosts     Additionally allow adding entries to /etc/hosts (with backup)
+      --fallback          Enable network remediation (probe feeds, attempt IP resolution)
+      --fallback-hosts    Additionally allow adding entries to /etc/hosts (with backup)
   -h, --help              Show this help
+
+Examples:
+  $SCRIPT_NAME -u && echo 'upgrades available' || echo 'up-to-date'
+  $SCRIPT_NAME -l                  # list available upgrades
+  $SCRIPT_NAME -y --no-opkg-update # upgrade without refresh, no confirmation
+  $SCRIPT_NAME -n -j               # dry-run with JSON summary
 EOF
 }
 
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
+      -V|--version) printf '%s v%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
       -y|--yes) ASSUME_YES=1; shift ;;
       -n|--dry-run) DRY_RUN=1; shift ;;
+      -u|--upgrade-check) CHECK_ONLY=1; QUIET=1; shift ;;
+      -l|--list-upgrades) LIST_ONLY=1; shift ;;
       -q|--quiet) QUIET=1; shift ;;
       -d|--debug) DEBUG=1; shift ;;
       -j|--json) JSON_SUMMARY=1; shift ;;
       --jsonl) JSONL_STREAM=1; shift ;;
       --no-backup) BACKUP_ENABLED=0; shift ;;
+      --no-opkg-update) SKIP_OPKG_UPDATE=1; shift ;;
       --keep-backups) KEEP_BACKUPS=1; shift ;;
       --allow-downgrades) ALLOW_DOWNGRADES=1; shift ;;
       --allow-kmods) SKIP_KMOD=0; shift ;;
@@ -851,8 +912,10 @@ trap 'cleanup' EXIT
 
 main() {
   parse_args "$@"
+  source_release
 
   log_info "===== $SCRIPT_NAME v$SCRIPT_VERSION start ====="
+  [ "$QUIET" -eq 0 ] && print_sysinfo
   [ "$BACKUP_ENABLED" -eq 1 ] && log_info "Backups enabled (dir: $BACKUP_DIR)"
   [ "$ALLOW_DOWNGRADES" -eq 1 ] && log_warn "Downgrades allowed"
   [ "$SKIP_KMOD" -eq 1 ] && log_info "Kernel/kmod auto-upgrades are disabled (use --allow-kmods to enable)"
@@ -863,12 +926,24 @@ main() {
   check_resources
   check_network
   check_feeds_network
-  opkg_update
+
+  if [ "$SKIP_OPKG_UPDATE" -eq 0 ]; then
+    opkg_update
+  else
+    log_info "Skipping opkg update (--no-opkg-update)"
+  fi
   parse_list_upgradable
 
   cand=0; skipcnt=0
   [ -n "$UPGR_LIST" ] && cand=$(printf '%s\n' "$UPGR_LIST" | wc -l | awk '{print $1}')
   [ -n "$SKIPPED_LIST" ] && skipcnt=$(printf '%s\n' "$SKIPPED_LIST" | wc -l | awk '{print $1}')
+
+  # upgrade-check mode: exit 0 if updates, 1 if none
+  if [ "$CHECK_ONLY" -eq 1 ]; then
+    [ "$cand" -gt 0 ] && exit 0
+    exit 1
+  fi
+
   if [ "$cand" -eq 0 ]; then
     log_info "System is up-to-date."
     if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi
@@ -877,16 +952,9 @@ main() {
 
   log_info "Upgradable packages: $cand (skipped upfront: $skipcnt)"
   if [ "$QUIET" -eq 0 ]; then
-    printf 'Packages to upgrade:\n'
-    while IFS= read -r line; do
-      [ -z "$line" ] && continue
-      pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; new=${rest##*|}
-      printf '  - %s: %s -> %s\n' "$pkg" "$old" "$new"
-    done <<EOF
-$UPGR_LIST
-EOF
+    print_table "$UPGR_LIST"
     if [ -n "$SKIPPED_LIST" ]; then
-      printf 'Skipped (pre-check):\n'
+      printf '\nSkipped (pre-check):\n'
       while IFS= read -r line; do
         [ -z "$line" ] && continue
         pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
@@ -896,6 +964,9 @@ $SKIPPED_LIST
 EOF
     fi
   fi
+
+  # list-only mode: print and exit
+  [ "$LIST_ONLY" -eq 1 ] && exit 0
 
   [ "$DRY_RUN" -eq 1 ] || confirm_or_exit
   perform_upgrades
