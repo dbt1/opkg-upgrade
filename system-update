@@ -18,6 +18,20 @@ check_status() {
     fi
 }
 
+# Non-fatal status: warn but do NOT abort. Used for the optional "base
+# packages first" pre-step. Upgrading a live base package (e.g. systemd)
+# via "opkg install" can return non-zero from a configure/postinst step even
+# though the files install correctly. That must not abort the whole update:
+# the main upgrader below runs unconditionally and handles these packages too.
+note_status() {
+    rc=$1; msg=$2
+    if [ "$rc" -ne 0 ]; then
+        printf '\r\033[2K[\033[33mWarn\033[0m]\t%s not pre-updated (rc=%s); main upgrader will handle it\n' "$msg" "$rc"
+    else
+        printf '\r\033[2K[\033[32mOK\033[0m]\t%s\n' "$msg"
+    fi
+}
+
 # Update package lists
 opkg update > /dev/null 2>&1
 check_status $? "Updating package lists"
@@ -30,7 +44,7 @@ for B in $BASEINSTALL; do
     if opkg list-upgradable 2>/dev/null | grep -q "^$B "; then
         printf '\r\033[2K[..]\tUpdating %s...' "$B"
         opkg install "$B" > /dev/null 2>&1
-        check_status $? "Update for $B"
+        note_status $? "Update for $B"
     else
         printf '\r\033[2K[\033[33mSkip\033[0m]\tNo updates available for %s\n' "$B"
     fi
