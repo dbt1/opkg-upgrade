@@ -41,6 +41,8 @@ test_removal_list_is_sanitised
 test_removal_list_comment_and_duplicate
 test_removal_order_does_not_matter
 test_unreadable_removal_list_exits_2
+test_removal_list_from_the_upgrades_is_applied
+test_readonly_modes_do_not_read_the_removal_list
 test_missing_given_removal_list_exits_1
 test_readonly_modes_leave_hosts_alone
 test_validate_ipv4_keeps_word_splitting
@@ -453,6 +455,49 @@ test_unreadable_removal_list_exits_2() {
   expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
   expect_eq "remove calls" "" "$(calls_for remove)"
   expect_contains "json" '{"name":"removal-list","from":"","to":"","reason":"unreadable"}' "$(json_line)"
+  expect_eq "removal-list failures" "1" "$(json_line | grep -o '"name":"removal-list"' | wc -l | tr -d ' ')"
+  rm -f "$T/opkg/calls"
+  run_upgrader --dry-run --json
+  expect_rc 2
+  expect_eq "removal-list failures (dry run)" "1" "$(json_line | grep -o '"name":"removal-list"' | wc -l | tr -d ' ')"
+  expect_no_changing_calls "--dry-run"
+}
+
+test_removal_list_from_the_upgrades_is_applied() {
+  # The list does not exist before the run; the upgrade writes it.
+  upgradable image-content a
+  installed image-content a old-pkg
+  printf 'image-content old-pkg\n' >"$T/opkg/upgrade-adds-removal"
+  run_upgrader -y --json
+  expect_rc 0
+  expect_eq "upgrade calls" "image-content a" "$(calls_for upgrade)"
+  expect_eq "remove calls" "old-pkg" "$(calls_for remove)"
+  expect_contains "json" '"removed":["old-pkg"]' "$(json_line)"
+  # A list that existed before keeps its names and gains the new one.
+  rm -f "$T/opkg/calls" "$REMOVAL_LIST"
+  installed old-pkg old-x
+  removal_list old-x
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "remove calls (existing list)" "old-x old-pkg" "$(calls_for remove)"
+}
+
+test_readonly_modes_do_not_read_the_removal_list() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  chmod 000 "$REMOVAL_LIST"
+  [ -r "$REMOVAL_LIST" ] && return 0
+  for mode in --list-upgrades --upgrade-check; do
+    run_upgrader "$mode" --json --jsonl
+    expect_rc 0
+    grep -q 'removal-list' "$T/out" "$T/err" && fail "$mode: removal list in the output: $(cat "$T/out" "$T/err")"
+  done
+  rm -f "$T/opkg/upgradable"
+  run_upgrader --list-upgrades --json --jsonl
+  expect_rc 0
+  grep -q 'removal-list' "$T/out" "$T/err" && fail "--list-upgrades without upgrades: removal list in the output"
+  expect_no_changing_calls "read-only modes"
 }
 
 test_missing_given_removal_list_exits_1() {

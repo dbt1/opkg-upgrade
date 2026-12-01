@@ -225,6 +225,10 @@ another-old-package   # trailing comments are fine
 ```
 
 - `#` starts a comment, blank lines are ignored.
+- The list is read again after the upgrades, so names that an upgrade
+  writes into it (for example a new image content package) are removed
+  in the same run.
+- `--list-upgrades` and `--upgrade-check` do not read the list.
 - A name that is not installed is skipped silently.
 - A name that occurs twice is removed once.
 - A package on the list is not upgraded first, even when the feed has a

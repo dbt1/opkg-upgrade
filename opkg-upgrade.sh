@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.19
+VERSION_PATCH=1.20
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -54,6 +54,7 @@ LIST_ONLY=0              # list upgradable and exit
 CHECK_ONLY=0             # silent check, exit 0=updates 1=none
 PRIORITY_PKGS=""         # upgraded first, in this order
 REMOVAL_LIST_GIVEN=0     # --removal-list was given: the file must exist
+RM_LIST_UNREADABLE=0     # the unreadable removal list is already recorded
 CONFIRMED=0              # the user already agreed to change the system
 LOCK_HELD=0              # this instance owns LOCK_FILE
 CONFIGURE_STATE=""       # result of opkg configure: "", ok, failed, failed_again
@@ -999,23 +1000,31 @@ EOF
   log_dbg "Processed $count candidate(s), $fail_count failed."
 }
 
-# Reads the names of REMOVAL_LIST into RM_WANTED, before the upgrades, so
-# that the upgrade loop can leave them out. Only well-formed names
-# (letters, digits, '+', '-', '.', '_', starting with a letter or digit)
-# are kept; other lines are skipped with a warning. The default list may
-# be missing; a list given with --removal-list must exist, and a list that
-# exists must be readable.
+# A list given with --removal-list must exist; checked before anything
+# else, so a mistyped path ends the run before it changes anything. The
+# default list may be missing.
+check_removal_list_path() {
+  if [ "$REMOVAL_LIST_GIVEN" -eq 1 ] && [ ! -e "$REMOVAL_LIST" ]; then
+    console_err "Removal list $REMOVAL_LIST does not exist."
+    exit 1
+  fi
+}
+
+# Reads the names of REMOVAL_LIST into RM_WANTED. Called before the
+# upgrades, so that the upgrade loop can leave them out, and again by
+# process_removals, because an upgrade may have brought a new list. Only
+# well-formed names (letters, digits, '+', '-', '.', '_', starting with a
+# letter or digit) are kept; other lines are skipped with a warning. A
+# list that exists must be readable; that failure is recorded once.
 read_removal_list() {
   RM_WANTED=""
   if [ ! -e "$REMOVAL_LIST" ]; then
-    if [ "$REMOVAL_LIST_GIVEN" -eq 1 ]; then
-      console_err "Removal list $REMOVAL_LIST does not exist."
-      exit 1
-    fi
     log_dbg "No removal list at $REMOVAL_LIST"
     return 0
   fi
   if [ ! -f "$REMOVAL_LIST" ] || [ ! -r "$REMOVAL_LIST" ]; then
+    [ "$RM_LIST_UNREADABLE" -eq 1 ] && return 1
+    RM_LIST_UNREADABLE=1
     log_err "Cannot read removal list $REMOVAL_LIST; it is not applied."
     append_nl FAILED_LIST "removal-list|||unreadable"
     emit_jsonl event=remove package=removal-list status=fail reason=unreadable
@@ -1041,10 +1050,12 @@ EOF
   RM_WANTED=$rm_wanted
 }
 
-# Removes the installed packages named in RM_WANTED. Runs after the
-# upgrades, so a package an upgrade already replaced is no longer installed
-# and is left alone.
+# Removes the installed packages named in REMOVAL_LIST, read anew: the
+# upgrades may have replaced the list. Runs after the upgrades, so a
+# package an upgrade already replaced is no longer installed and is left
+# alone.
 process_removals() {
+  read_removal_list
   rm_wanted=$RM_WANTED
   [ -z "$rm_wanted" ] && return 0
 
@@ -1342,7 +1353,7 @@ main() {
   acquire_lock
   check_binaries
   check_resources
-  read_removal_list
+  check_removal_list_path
   check_network
   check_feeds_network
 
@@ -1388,6 +1399,9 @@ EOF
 
     # list-only mode: print and exit
     [ "$LIST_ONLY" -eq 1 ] && exit 0
+
+    # Packages the list removes are not upgraded first.
+    read_removal_list
 
     if [ "$DRY_RUN" -eq 0 ]; then
       confirm_or_exit

@@ -250,6 +250,10 @@ weiteres-altes-paket   # Kommentare am Zeilenende sind erlaubt
 ```
 
 - `#` beginnt einen Kommentar, Leerzeilen werden ignoriert.
+- Die Liste wird nach den Upgrades erneut gelesen; Namen, die ein Upgrade
+  hineinschreibt (etwa ein neues Image-Inhaltspaket), werden also im
+  selben Lauf entfernt.
+- `--list-upgrades` und `--upgrade-check` lesen die Liste nicht.
 - Ein Name, der nicht installiert ist, wird ohne Meldung übergangen.
 - Ein Name, der zweimal vorkommt, wird einmal entfernt.
 - Ein Paket aus der Liste wird vorher nicht aktualisiert, auch wenn der

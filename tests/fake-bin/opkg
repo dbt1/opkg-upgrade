@@ -10,6 +10,9 @@
 #   upgrade-removes lines "NAME OTHER": "opkg upgrade NAME" removes OTHER
 #                   as an orphaned dependency, prints opkg's lines for it
 #                   and drops OTHER from installed
+#   upgrade-adds-removal  lines "NAME OTHER": "opkg upgrade NAME" appends
+#                   OTHER to the file $REMOVAL_LIST, as an upgraded image
+#                   content package does
 #   fail-remove     names for which "opkg remove" fails, one per line
 #   remove-blocked-by  lines "NAME OTHER": "opkg remove NAME" fails while
 #                   OTHER is installed (OTHER depends on NAME); a removal
@@ -85,6 +88,9 @@ case "$cmd" in
   upgrade|remove)
     rc=0
     for p in "$@"; do
+      if [ "$cmd" = upgrade ] && [ -f "$d/upgrade-adds-removal" ]; then
+        awk -v p="$p" '$1 == p { print $2 }' "$d/upgrade-adds-removal" >>"${REMOVAL_LIST:?}"
+      fi
       if [ "$cmd" = upgrade ] && listed downgrade-upgrade "$p"; then
         echo "Not downgrading package $p on root from 2.0 to 1.0."
       elif listed "fail-$cmd" "$p"; then
