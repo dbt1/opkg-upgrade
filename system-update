@@ -20,7 +20,7 @@ if [ -z "$UPGRADER" ] || [ ! -x "$UPGRADER" ]; then
     exit 1
 fi
 
-"$UPGRADER" -y --priority "$PRIORITY" "$@"
+"$UPGRADER" -y --no-recommends --priority "$PRIORITY" "$@"
 rc=$?
 
 case "$rc" in

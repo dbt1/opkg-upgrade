@@ -3,11 +3,16 @@
 #   upgradable      text printed by "opkg list-upgradable"
 #   installed       package names reported as installed, one per line
 #   fail-upgrade    names for which "opkg upgrade" fails, one per line
+#   downgrade-upgrade  names for which "opkg upgrade" is refused as a
+#                   downgrade, one per line; "opkg install --force-downgrade"
+#                   succeeds for them
 #   fail-remove     names for which "opkg remove" fails, one per line
 #   fail-update     if present, "opkg update" fails
 #   fail-configure  if present, "opkg configure" fails
 #   fail-list-installed  if present, "opkg list-installed" fails
 # Every invocation is appended to $FAKE_OPKG_DIR/calls as one line.
+# Global options in front of the sub-command (opkg --no-install-recommends
+# upgrade a) are skipped when the sub-command is looked up.
 
 d=${FAKE_OPKG_DIR:?FAKE_OPKG_DIR is not set}
 printf '%s\n' "$*" >>"$d/calls"
@@ -16,6 +21,12 @@ listed() {
   [ -f "$d/$1" ] && grep -Fqx -- "$2" "$d/$1"
 }
 
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -*) shift ;;
+    *) break ;;
+  esac
+done
 cmd=$1
 [ $# -gt 0 ] && shift
 
@@ -51,7 +62,11 @@ case "$cmd" in
   upgrade|remove)
     rc=0
     for p in "$@"; do
-      if listed "fail-$cmd" "$p"; then
+      if [ "$cmd" = upgrade ] && listed downgrade-upgrade "$p"; then
+        echo "Collected errors:"
+        echo " * Not downgrading package $p from 2.0 to 1.0."
+        rc=1
+      elif listed "fail-$cmd" "$p"; then
         echo "Collected errors:"
         echo " * $cmd of $p failed."
         rc=1

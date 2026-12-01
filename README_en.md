@@ -133,6 +133,7 @@ opkg-upgrade --jsonl
 | `--keep-backups`      |       | Keep backups |
 | `--allow-downgrades`  |       | Allow downgrades |
 | `--allow-kmods`       |       | Kernel/kmod updates |
+| `--no-recommends`     |       | Do not install recommended packages |
 | `--priority "<names>"` |      | Upgrade these packages first, in the given order |
 | `--removal-list <FILE>` |     | Remove the installed packages named in FILE |
 | `--log-file <FILE>`   |       | Set log file |
@@ -142,6 +143,13 @@ opkg-upgrade --jsonl
 
 Kernel and kmod packages (`kernel`, `kernel-*`, `kmod-*`) are skipped
 unless `--allow-kmods` is given.
+
+An image built without recommended packages keeps its package set under
+upgrades only if opkg is told so: opkg installs the missing recommendations
+of every package it upgrades. With `--no-recommends`, each call that
+installs or upgrades a package (also the forced downgrade) gets opkg's
+`--no-install-recommends`; the other opkg calls stay as they are. The
+installed opkg must know that option.
 
 ---
 
@@ -158,13 +166,16 @@ An upgrade run ends with one of three values:
 `--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
 if not. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
 
-Every run starts with `opkg configure`, which finishes packages left
-unconfigured by an interrupted run. A failure there is logged as a warning
-and does not stop the run.
+A real upgrade run starts with `opkg configure`, which finishes packages
+left unconfigured by an interrupted run (not with `--dry-run`,
+`--list-upgrades` or `--upgrade-check`). A failure there is logged as a
+warning and does not stop the run.
 
-The wrapper `system-update` runs `opkg-upgrade.sh -y --priority "systemd
-busybox coreutils"` and prints one status line (`[OK]`, `[Warn]` for
-status `2`, `[Error]` otherwise). It exits with the upgrader's status.
+The wrapper `system-update` is meant for the plain call. It runs
+`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`
+and prints one status line (`[OK]`, `[Warn]` for status `2`, `[Error]`
+otherwise), also when arguments are passed through to the upgrader. It
+exits with the upgrader's status.
 
 ---
 

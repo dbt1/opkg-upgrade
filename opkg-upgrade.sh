@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.16
+VERSION_PATCH=1.17
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -42,6 +42,7 @@ JSONL_STREAM=0
 BACKUP_ENABLED=1
 KEEP_BACKUPS=0
 ALLOW_DOWNGRADES=0
+NO_RECOMMENDS=0          # pass --no-install-recommends to calls that install or upgrade
 SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
 SKIP_OPKG_UPDATE=0       # skip opkg update at start
 LIST_ONLY=0              # list upgradable and exit
@@ -706,8 +707,12 @@ do_upgrade_one() {
 
   backup_package "$pkg"
 
+  # Unquoted on purpose: empty without the option, so the call is unchanged.
+  rec_opt=""
+  [ "$NO_RECOMMENDS" -eq 1 ] && rec_opt="--no-install-recommends"
+
   cmd="upgrade"
-  out=$(opkg $cmd "$pkg" 2>&1)
+  out=$(opkg $rec_opt $cmd "$pkg" 2>&1)
   rc=$?
   printf '%s\n' "$out" >>"$LOG_FILE"
   [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
@@ -723,7 +728,7 @@ do_upgrade_one() {
     *"Not downgrading "*|*"forbidden downgrade"*)
       if [ "$ALLOW_DOWNGRADES" -eq 1 ]; then
         log_warn "Retry with --force-downgrade for $pkg"
-        out2=$(opkg install --force-downgrade "$pkg" 2>&1)
+        out2=$(opkg $rec_opt install --force-downgrade "$pkg" 2>&1)
         rc2=$?
         printf '%s\n' "$out2" >>"$LOG_FILE"
         [ "$QUIET" -eq 0 ] && printf '%s\n' "$out2"
@@ -979,6 +984,8 @@ Usage: $SCRIPT_NAME [options]
       --keep-backups      Keep backups after successful upgrade
       --allow-downgrades  Allow package downgrades
       --allow-kmods       Allow kernel/kmod auto-upgrades (dangerous)
+      --no-recommends     Do not install recommended packages (needs an
+                          opkg that knows --no-install-recommends)
       --priority "P..."   Upgrade these packages first, in this order
       --removal-list F    Remove installed packages named in F
                           (default: $REMOVAL_LIST)
@@ -1032,6 +1039,7 @@ parse_args() {
       --keep-backups) KEEP_BACKUPS=1; shift ;;
       --allow-downgrades) ALLOW_DOWNGRADES=1; shift ;;
       --allow-kmods) SKIP_KMOD=0; shift ;;
+      --no-recommends) NO_RECOMMENDS=1; shift ;;
       --priority) PRIORITY_PKGS="$2"; shift 2 ;;
       --removal-list) REMOVAL_LIST="$2"; shift 2 ;;
       --fallback) FALLBACK_NET=1; shift ;;

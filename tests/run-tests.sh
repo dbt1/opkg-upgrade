@@ -44,6 +44,11 @@ test_missing_option_value_exits_1
 test_feed_update_failure_exits_1
 test_kernel_names_are_skipped
 test_json_summary_has_removed
+test_no_recommends_flag
+test_recommends_default_unchanged
+test_no_recommends_on_forced_downgrade
+test_no_recommends_only_on_installing_calls
+test_wrapper_passes_no_recommends
 test_wrapper_passes_priority
 test_wrapper_passes_arguments
 test_wrapper_status_ok
@@ -79,6 +84,7 @@ upgradable() {
 installed()    { printf '%s\n' "$@" >>"$T/opkg/installed"; }
 fail_upgrade() { printf '%s\n' "$@" >>"$T/opkg/fail-upgrade"; }
 fail_remove()  { printf '%s\n' "$@" >>"$T/opkg/fail-remove"; }
+refuse_downgrade() { printf '%s\n' "$@" >>"$T/opkg/downgrade-upgrade"; }
 removal_list() { printf '%s\n' "$@" >>"$REMOVAL_LIST"; }
 
 # A hanging upgrader ends after TEST_TIMEOUT seconds (default 60) with
@@ -114,16 +120,19 @@ STUB
 }
 
 # calls_for CMD : package arguments of every "opkg CMD" call, in order
+# (global options in front of CMD are ignored)
 calls_for() {
   [ -f "$T/opkg/calls" ] || return 0
-  awk -v c="$1" '$1 == c { for (i = 2; i <= NF; i++) { printf "%s%s", sep, $i; sep = " " } }
+  awk -v c="$1" '{ s = 1; while (s < NF && $s ~ /^-/) s++ }
+                 $s == c { for (i = s + 1; i <= NF; i++) { printf "%s%s", sep, $i; sep = " " } }
                  END { printf "\n" }' "$T/opkg/calls"
 }
 
 # first_call_line CMD : line number of the first "opkg CMD" call, 0 if none
 first_call_line() {
   [ -f "$T/opkg/calls" ] || { echo 0; return 0; }
-  awk -v c="$1" '$1 == c { print NR; found = 1; exit } END { if (!found) print 0 }' "$T/opkg/calls"
+  awk -v c="$1" '{ s = 1; while (s < NF && $s ~ /^-/) s++ }
+                 $s == c { print NR; found = 1; exit } END { if (!found) print 0 }' "$T/opkg/calls"
 }
 
 json_line() {
@@ -151,7 +160,9 @@ expect_contains() {
 }
 
 expect_no_changing_calls() {
-  if [ -f "$T/opkg/calls" ] && awk '$1 == "configure" || $1 == "upgrade" || $1 == "install" || $1 == "remove" { bad = 1 } END { exit !bad }' "$T/opkg/calls"; then
+  if [ -f "$T/opkg/calls" ] && awk '{ i = 1; while (i < NF && $i ~ /^-/) i++ }
+                                   $i == "configure" || $i == "upgrade" || $i == "install" || $i == "remove" { bad = 1 }
+                                   END { exit !bad }' "$T/opkg/calls"; then
     fail "$1: changing opkg call found: $(tr '\n' ';' <"$T/opkg/calls")"
   fi
 }
@@ -381,6 +392,74 @@ test_json_summary_has_removed() {
   fi
 }
 
+# calls_lines : every recorded opkg call, one per line, joined with ";"
+calls_lines() {
+  [ -f "$T/opkg/calls" ] || return 0
+  tr '\n' ';' <"$T/opkg/calls"
+}
+
+test_no_recommends_flag() {
+  upgradable a b
+  run_upgrader -y --no-recommends
+  expect_rc 0
+  calls=";$(calls_lines)"
+  expect_contains "calls" ";--no-install-recommends upgrade a;" "$calls"
+  expect_contains "calls" ";--no-install-recommends upgrade b;" "$calls"
+  grep -q '^upgrade ' "$T/opkg/calls" && fail "upgrade call without the option: $(calls_lines)"
+}
+
+test_recommends_default_unchanged() {
+  upgradable a b
+  run_upgrader -y
+  expect_rc 0
+  grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option in a default run: $(calls_lines)"
+  grep '^upgrade ' "$T/opkg/calls" | tr '\n' ';' >"$T/upgrade-lines"
+  expect_eq "upgrade lines" "upgrade a;upgrade b;" "$(cat "$T/upgrade-lines")"
+}
+
+test_no_recommends_on_forced_downgrade() {
+  upgradable a
+  refuse_downgrade a
+  run_upgrader -y --allow-downgrades --no-recommends
+  expect_rc 0
+  calls=";$(calls_lines)"
+  expect_contains "calls" ";--no-install-recommends upgrade a;" "$calls"
+  expect_contains "calls" ";--no-install-recommends install --force-downgrade a;" "$calls"
+  grep -q '^install ' "$T/opkg/calls" && fail "retry without the option: $(calls_lines)"
+  # Without the option the retry stays as it is.
+  : >"$T/opkg/calls"
+  run_upgrader -y --allow-downgrades
+  expect_rc 0
+  calls=";$(calls_lines)"
+  expect_contains "calls" ";install --force-downgrade a;" "$calls"
+  grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option in a default run: $(calls_lines)"
+}
+
+test_no_recommends_only_on_installing_calls() {
+  upgradable a
+  installed old-a keep
+  removal_list old-a
+  run_upgrader -y --no-recommends
+  expect_rc 0
+  expect_contains "calls" "remove old-a" "$(calls_lines)"
+  for c in configure update list-upgradable list-installed remove; do
+    grep -q "^$c" "$T/opkg/calls" || fail "no plain '$c' call: $(calls_lines)"
+  done
+  grep -- '--no-install-recommends' "$T/opkg/calls" | grep -v '^--no-install-recommends upgrade ' &&
+    fail "option on a call that installs nothing: $(calls_lines)"
+}
+
+test_wrapper_passes_no_recommends() {
+  d=$(stub_wrapper_dir 0)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 0
+  case "$(tr '\n' ' ' <"$T/stub-args")" in
+    "-y --no-recommends --priority "*) ;;
+    *) fail "arguments of the upgrader: $(tr '\n' ' ' <"$T/stub-args")" ;;
+  esac
+}
+
 test_wrapper_passes_priority() {
   upgradable a b systemd c busybox
   run_wrapper
@@ -393,7 +472,7 @@ test_wrapper_passes_arguments() {
   PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" --dry-run --json </dev/null >"$T/out" 2>"$T/err"
   RC=$?
   expect_rc 0
-  expect_eq "arguments of the upgrader" "-y --priority systemd busybox coreutils --dry-run --json" \
+  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils --dry-run --json" \
     "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
   expect_contains "stdout" "stub upgrader output" "$(cat "$T/out")"
 }
@@ -438,7 +517,7 @@ test_wrapper_makes_no_opkg_call_itself() {
   RC=$?
   expect_rc 0
   [ -s "$T/opkg/calls" ] && fail "the wrapper called opkg: $(tr '\n' ';' <"$T/opkg/calls")"
-  expect_eq "arguments of the upgrader" "-y --priority systemd busybox coreutils" \
+  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils" \
     "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
 }
 

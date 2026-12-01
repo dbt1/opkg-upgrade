@@ -153,6 +153,7 @@ opkg-upgrade --jsonl
 | `--keep-backups`      |      | Backups behalten |
 | `--allow-downgrades`  |      | Downgrades erlauben |
 | `--allow-kmods`       |      | Kernel/kmod-Updates |
+| `--no-recommends`     |      | Empfohlene Pakete nicht installieren |
 | `--priority "<Namen>"` |     | Diese Pakete zuerst aktualisieren, in der angegebenen Reihenfolge |
 | `--removal-list <FILE>` |    | Die in FILE genannten installierten Pakete entfernen |
 | `--log-file <FILE>`   |      | Log-Datei setzen |
@@ -162,6 +163,14 @@ opkg-upgrade --jsonl
 
 Kernel- und kmod-Pakete (`kernel`, `kernel-*`, `kmod-*`) werden
 übersprungen, solange `--allow-kmods` nicht angegeben ist.
+
+Ein Image, das ohne empfohlene Pakete gebaut wurde, behält seinen
+Paketbestand bei Upgrades nur, wenn opkg es gesagt bekommt: opkg
+installiert zu jedem Paket, das es aktualisiert, die fehlenden
+Empfehlungen nach. Mit `--no-recommends` erhält jeder Aufruf, der ein
+Paket installiert oder aktualisiert (auch das erzwungene Downgrade), die
+opkg-Option `--no-install-recommends`; die übrigen opkg-Aufrufe bleiben
+unverändert. Das installierte opkg muss diese Option kennen.
 
 ---
 
@@ -179,13 +188,16 @@ Ein Upgrade-Lauf endet mit einem von drei Werten:
 verfügbar sind, `1`, wenn nicht. `--dry-run`, `--list-upgrades` und
 `--upgrade-check` ändern nichts.
 
-Jeder Lauf beginnt mit `opkg configure`; das schließt Pakete ab, die ein
-unterbrochener Lauf unkonfiguriert hinterlassen hat. Ein Fehler dabei wird
-als Warnung protokolliert und stoppt den Lauf nicht.
+Ein echter Upgrade-Lauf beginnt mit `opkg configure`; das schließt Pakete
+ab, die ein unterbrochener Lauf unkonfiguriert hinterlassen hat (nicht bei
+`--dry-run`, `--list-upgrades` und `--upgrade-check`). Ein Fehler dabei
+wird als Warnung protokolliert und stoppt den Lauf nicht.
 
-Der Wrapper `system-update` ruft `opkg-upgrade.sh -y --priority "systemd
-busybox coreutils"` auf und gibt eine Statuszeile aus (`[OK]`, `[Warn]` bei
-Status `2`, sonst `[Error]`). Er endet mit dem Status des Upgraders.
+Der Wrapper `system-update` ist für den einfachen Aufruf gedacht. Er ruft
+`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`
+auf und gibt eine Statuszeile aus (`[OK]`, `[Warn]` bei Status `2`, sonst
+`[Error]`), auch wenn Argumente an den Upgrader durchgereicht werden. Er
+endet mit dem Status des Upgraders.
 
 ---
 
