@@ -1,4 +1,4 @@
 #!/bin/sh
 # Test double for id: the upgrader only asks for the user id and must
-# believe it runs as root.
-echo 0
+# believe it runs as root, unless FAKE_UID names another user id.
+echo "${FAKE_UID:-0}"

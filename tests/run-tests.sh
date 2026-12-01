@@ -43,6 +43,9 @@ test_comment_only_list_needs_no_installed_list
 test_removals_also_without_upgrades
 test_removal_needs_confirmation
 test_second_instance_is_refused
+test_non_root_never_touches_the_lock
+test_invalid_lock_content_is_stale
+test_two_instances_make_one_run
 test_missing_option_value_exits_1
 test_feed_update_failure_exits_1
 test_list_upgradable_failure_exits_1
@@ -437,6 +440,52 @@ test_second_instance_is_refused() {
   expect_rc 1
   [ -s "$T/opkg/calls" ] && fail "opkg was called: $(tr '\n' ';' <"$T/opkg/calls")"
   expect_eq "lock file of the first instance" "$$" "$(cat "$LOCK_FILE" 2>/dev/null)"
+}
+
+test_non_root_never_touches_the_lock() {
+  upgradable a
+  FAKE_UID=1000
+  export FAKE_UID
+  run_upgrader -y
+  expect_rc 1
+  [ -e "$LOCK_FILE" ] && fail "a non-root run created the lock file"
+  grep -F '[ERROR]' "$LOG_FILE" 2>/dev/null | grep -Fq 'Must be run as root' ||
+    fail "no 'Must be run as root' in the log"
+  for content in 0 "$$"; do
+    echo "$content" >"$LOCK_FILE"
+    : >"$LOG_FILE"
+    run_upgrader -y
+    expect_rc 1
+    expect_eq "lock file with '$content'" "$content" "$(cat "$LOCK_FILE" 2>/dev/null)"
+    grep -Fq 'Must be run as root' "$LOG_FILE" || fail "lock '$content': no 'Must be run as root' in the log"
+  done
+  [ -s "$T/opkg/calls" ] && fail "opkg was called: $(calls_lines)"
+}
+
+test_invalid_lock_content_is_stale() {
+  upgradable a
+  for content in 0 -1 00 abc "1 2" ""; do
+    printf '%s\n' "$content" >"$LOCK_FILE"
+    rm -f "$T/opkg/calls"
+    run_upgrader -y
+    expect_rc 0
+    expect_eq "upgrade calls with lock '$content'" "a" "$(calls_for upgrade)"
+    [ -e "$LOCK_FILE" ] && fail "lock '$content': lock file left behind"
+  done
+}
+
+test_two_instances_make_one_run() {
+  upgradable a
+  echo 1 >"$T/opkg/delay-update"
+  PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" -y </dev/null >"$T/out1" 2>&1 &
+  p1=$!
+  PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" -y </dev/null >"$T/out2" 2>&1 &
+  p2=$!
+  wait "$p1"; r1=$?
+  wait "$p2"; r2=$?
+  expect_eq "exit statuses" "0 1" "$(printf '%s\n' "$r1" "$r2" | sort | tr '\n' ' ' | sed 's/ $//')"
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  [ -e "$LOCK_FILE" ] && fail "lock file left behind"
 }
 
 test_missing_option_value_exits_1() {

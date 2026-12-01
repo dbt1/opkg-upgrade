@@ -12,6 +12,7 @@
 #                   and drops OTHER from installed
 #   fail-remove     names for which "opkg remove" fails, one per line
 #   fail-update     if present, "opkg update" fails
+#   delay-update    seconds "opkg update" waits before it answers
 #   fail-configure  if present, "opkg configure" fails
 #   fail-configure-once  if present, the next "opkg configure" fails and
 #                   removes this file
@@ -39,6 +40,7 @@ cmd=$1
 
 case "$cmd" in
   update)
+    [ -f "$d/delay-update" ] && sleep "$(cat "$d/delay-update")"
     if [ -f "$d/fail-update" ]; then
       echo "Collected errors:"
       echo " * opkg_download: Failed to download feed index."

@@ -221,23 +221,47 @@ END {
 # Locking
 ###############################################################################
 
+# Creates LOCK_FILE holding this pid in one step that fails when the file
+# exists (noclobber opens it exclusively), so two instances cannot both
+# succeed.
+create_lock_file() {
+  ( set -C; printf '%s\n' "$$" >"$LOCK_FILE" ) 2>/dev/null
+}
+
 acquire_lock() {
   if have_cmd lock; then
     lock -n "$LOCK_FILE" || { log_err "Another instance is running (lock busy)."; exit 1; }
     LOCK_HELD=1
     return 0
   fi
-  if [ -f "$LOCK_FILE" ]; then
-    pid=$(cat "$LOCK_FILE" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      log_err "Another instance is running (pid $pid)."
-      exit 1
-    fi
-    log_warn "Removing stale lock (pid $pid)."
-    rm -f "$LOCK_FILE" 2>/dev/null
+  if create_lock_file; then
+    LOCK_HELD=1
+    return 0
   fi
-  echo $$ >"$LOCK_FILE" || { log_err "Cannot create lockfile."; exit 1; }
-  LOCK_HELD=1
+  if [ ! -e "$LOCK_FILE" ]; then
+    log_err "Cannot create lockfile $LOCK_FILE."
+    exit 1
+  fi
+  pid=$(cat "$LOCK_FILE" 2>/dev/null)
+  # Only a positive decimal number is a pid: "kill -0 0" or "kill -0 -1"
+  # would test this process group or every process and always succeed.
+  case "$pid" in
+    ''|*[!0-9]*|0*) ;;
+    *)
+      if kill -0 "$pid" 2>/dev/null; then
+        log_err "Another instance is running (pid $pid)."
+        exit 1
+      fi
+      ;;
+  esac
+  log_warn "Removing stale lock (content '$pid')."
+  rm -f "$LOCK_FILE" 2>/dev/null
+  if create_lock_file; then
+    LOCK_HELD=1
+    return 0
+  fi
+  log_err "Another instance took the lock first."
+  exit 1
 }
 
 release_lock() {
@@ -245,7 +269,10 @@ release_lock() {
   [ "$LOCK_HELD" -eq 1 ] || return 0
   LOCK_HELD=0
   if have_cmd lock; then
+    # The lock utility keeps its file; removing it could break the lock
+    # of an instance that is waiting for it.
     lock -u "$LOCK_FILE" 2>/dev/null || true
+    return 0
   fi
   rm -f "$LOCK_FILE" 2>/dev/null || true
 }
@@ -1219,8 +1246,9 @@ main() {
   [ "$ALLOW_DOWNGRADES" -eq 1 ] && log_warn "Downgrades allowed"
   [ "$SKIP_KMOD" -eq 1 ] && log_info "Kernel/kmod auto-upgrades are disabled (use --allow-kmods to enable)"
 
-  acquire_lock
+  # Root first: a non-root caller must not create or remove the lock file.
   ensure_root
+  acquire_lock
   check_binaries
   check_resources
   read_removal_list
