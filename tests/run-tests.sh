@@ -38,6 +38,16 @@ test_no_changes_in_readonly_modes
 test_removal_list
 test_removal_failure_exits_2
 test_removal_list_is_sanitised
+test_removal_list_comment_and_duplicate
+test_removal_order_does_not_matter
+test_unreadable_removal_list_exits_2
+test_missing_given_removal_list_exits_1
+test_readonly_modes_leave_hosts_alone
+test_validate_ipv4_keeps_word_splitting
+test_fallback_hosts_run_removes_dotted_names
+test_dry_run_reports_removals
+test_json_strings_are_escaped
+test_no_recommends_mode_is_logged
 test_installed_list_failure_exits_2
 test_comment_only_list_needs_no_installed_list
 test_removals_also_without_upgrades
@@ -89,7 +99,11 @@ setup() {
   LOCK_FILE=$T/lock
   BACKUP_DIR=$T/backup
   REMOVAL_LIST=$T/removed-packages
+  HOSTS_FILE=$T/hosts
+  OPKG_CONF_DIR=$T/opkg-conf
+  OPKG_CONF=$T/opkg.conf
   export FAKE_OPKG_DIR LOG_FILE LOCK_FILE BACKUP_DIR REMOVAL_LIST
+  export HOSTS_FILE OPKG_CONF_DIR OPKG_CONF
   FAILED=0
 }
 
@@ -105,6 +119,15 @@ fail_upgrade() { printf '%s\n' "$@" >>"$T/opkg/fail-upgrade"; }
 fail_remove()  { printf '%s\n' "$@" >>"$T/opkg/fail-remove"; }
 refuse_downgrade() { printf '%s\n' "$@" >>"$T/opkg/downgrade-upgrade"; }
 removal_list() { printf '%s\n' "$@" >>"$REMOVAL_LIST"; }
+
+# feed_down HOST : an opkg feed at http://HOST/base that answers only once
+# the hosts file has an entry for HOST
+feed_down() {
+  mkdir -p "$OPKG_CONF_DIR"
+  printf 'src/gz base http://%s/base\n' "$1" >>"$OPKG_CONF_DIR/base.conf"
+  printf '%s\n' "$1" >>"$T/opkg/feeds-down"
+  printf '127.0.0.1\tlocalhost\n' >"$HOSTS_FILE"
+}
 
 # A hanging upgrader ends after TEST_TIMEOUT seconds (default 60) with
 # status 124 instead of stalling the suite (when the host has timeout).
@@ -367,7 +390,10 @@ test_removal_failure_exits_2() {
   fail_remove old-b
   run_upgrader -y --json --jsonl
   expect_rc 2
-  expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+  # old-a was removed, so old-b gets a second attempt.
+  expect_eq "remove calls" "old-a old-b old-b" "$(calls_for remove)"
+  expect_eq "jsonl fail events for old-b" "1" \
+    "$(grep -Fcx '{"event":"remove","package":"old-b","status":"fail"}' "$T/out")"
   j=$(json_line)
   expect_contains "json" '"removed":["old-a"]' "$j"
   expect_contains "json" '{"name":"old-b","from":"","to":"","reason":"remove_failed"}' "$j"
@@ -387,6 +413,146 @@ test_removal_list_is_sanitised() {
   expect_log_warning "command substitution line" '$(touch'
   expect_log_warning "backquote line" '`touch'
   expect_log_warning "option-like line" "--force-depends"
+}
+
+test_removal_list_comment_and_duplicate() {
+  installed old-a old-b
+  removal_list "old-a   # left the image" "old-b#no blank before the comment" "old-a"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+}
+
+test_removal_order_does_not_matter() {
+  installed old-lib old-app
+  # old-app depends on old-lib, but old-lib comes first.
+  removal_list old-lib old-app
+  printf 'old-lib old-app\n' >"$T/opkg/remove-blocked-by"
+  run_upgrader -y --json
+  expect_rc 0
+  expect_eq "remove calls" "old-lib old-app old-lib" "$(calls_for remove)"
+  j=$(json_line)
+  expect_contains "json" '"failed":[],' "$j"
+  expect_contains "json" '"removed":["old-app","old-lib"]' "$j"
+  grep -q 'Collected errors:' "$T/out" && fail "output of the failed first attempt on stdout"
+  grep -Fq 'depended upon' "$LOG_FILE" || fail "output of the failed first attempt not in the log"
+}
+
+test_unreadable_removal_list_exits_2() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  chmod 000 "$REMOVAL_LIST"
+  # root reads every file; the case cannot be made there.
+  [ -r "$REMOVAL_LIST" ] && return 0
+  run_upgrader -y --json
+  expect_rc 2
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_contains "json" '{"name":"removal-list","from":"","to":"","reason":"unreadable"}' "$(json_line)"
+}
+
+test_missing_given_removal_list_exits_1() {
+  upgradable a
+  run_upgrader -y --removal-list "$T/no-such-list"
+  expect_rc 1
+  [ -s "$T/opkg/calls" ] && fail "opkg was called: $(calls_lines)"
+  expect_contains "stderr" "$T/no-such-list" "$(cat "$T/err")"
+  # The default path may be missing.
+  run_upgrader -y
+  expect_rc 0
+}
+
+test_readonly_modes_leave_hosts_alone() {
+  upgradable a
+  feed_down feed.example
+  for mode in --dry-run --list-upgrades --upgrade-check; do
+    run_upgrader "$mode" --fallback-hosts
+    expect_rc 1
+    expect_eq "$mode: hosts file" "$(printf '127.0.0.1\tlocalhost')" "$(cat "$HOSTS_FILE")"
+    [ -e "$HOSTS_FILE.opkg-upgrade.bak" ] && fail "$mode: hosts backup written"
+    expect_log_warning "$mode" "ignored"
+    expect_no_changing_calls "$mode"
+  done
+}
+
+test_validate_ipv4_keeps_word_splitting() {
+  sed -n '/^validate_ipv4() {/,/^}/p' "$UPGRADER" >"$T/fn.sh"
+  [ -s "$T/fn.sh" ] || { fail "validate_ipv4 not found"; return; }
+  cat >>"$T/fn.sh" <<'FN'
+check_split() {
+  set -- $list
+  [ "$#|${1:-}|${2:-}" = "2|pkg-a|libssl1.1" ] || echo "words after the $where address: '$*'"
+}
+list="pkg-a libssl1.1"
+validate_ipv4 192.0.2.10 || echo "192.0.2.10 refused"
+where=valid; check_split
+validate_ipv4 256.1.1.1 && echo "256.1.1.1 accepted"
+where=invalid; check_split
+for ip in 1.2.3 1.2.3.4.5 1..2.3 1.2.3. .1.2.3 1.2.3.a 1234.1.1.1 ""; do
+  validate_ipv4 "$ip" && echo "'$ip' accepted"
+done
+validate_ipv4 0.0.0.0 || echo "0.0.0.0 refused"
+validate_ipv4 255.255.255.255 || echo "255.255.255.255 refused"
+where=last; check_split
+FN
+  expect_eq "validate_ipv4" "" "$($SHELL_CMD "$T/fn.sh" 2>&1)"
+}
+
+test_fallback_hosts_run_removes_dotted_names() {
+  installed pkg-a libssl1.1
+  removal_list pkg-a libssl1.1
+  feed_down feed.example
+  run_upgrader -y --fallback --fallback-hosts
+  expect_rc 0
+  expect_eq "remove calls" "pkg-a libssl1.1" "$(calls_for remove)"
+  grep -q 'feed.example' "$HOSTS_FILE" || fail "no hosts entry written"
+  [ -e "$HOSTS_FILE.opkg-upgrade.bak" ] || fail "no backup of the hosts file"
+}
+
+test_dry_run_reports_removals() {
+  upgradable a
+  installed old-a old-b
+  removal_list old-a old-b
+  run_upgrader --dry-run --json --jsonl
+  expect_rc 0
+  expect_no_changing_calls "--dry-run"
+  grep -Fqx '  - old-a' "$T/out" || fail "old-a not listed on the console: $(cat "$T/out")"
+  grep -Fqx '  - old-b' "$T/out" || fail "old-b not listed on the console"
+  expect_contains "json" '"removed":["old-a","old-b"]' "$(json_line)"
+  grep -Fqx '{"event":"remove","package":"old-a","status":"dryrun"}' "$T/out" || fail "no jsonl dryrun event for old-a"
+  grep -Fqx '{"event":"remove","package":"old-b","status":"dryrun"}' "$T/out" || fail "no jsonl dryrun event for old-b"
+}
+
+test_json_strings_are_escaped() {
+  tab=$(printf '\t')
+  REMOVAL_LIST="$T/we\"ird\\|na${tab}me"
+  BACKUP_DIR="$T/back\"up"
+  export REMOVAL_LIST BACKUP_DIR
+  upgradable a
+  installed old-a
+  removal_list old-a
+  : >"$T/opkg/fail-list-installed"
+  run_upgrader -y --json
+  expect_rc 2
+  j=$(json_line)
+  expect_contains "json" "{\"name\":\"$T"'/we\"ird\\|na\u0009me","from":"","to":"","reason":"list_installed_failed"}' "$j"
+  expect_contains "json" "\"backup_dir\":\"$T"'/back\"up"}' "$j"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$j" | python3 -c '
+import json, os, sys
+j = json.load(sys.stdin)
+assert j["failed"][0]["name"] == os.environ["REMOVAL_LIST"]
+assert j["transaction"]["backup_dir"] == os.environ["BACKUP_DIR"]
+' 2>/dev/null || fail "json summary is not valid JSON or a string differs: '$j'"
+  fi
+}
+
+test_no_recommends_mode_is_logged() {
+  run_upgrader -y
+  grep -Fq -- '--no-recommends' "$LOG_FILE" && fail "mode line without the option"
+  run_upgrader -y --no-recommends
+  expect_eq "mode lines" "1" "$(grep -Fc -- '--no-recommends' "$LOG_FILE")"
 }
 
 test_installed_list_failure_exits_2() {

@@ -170,13 +170,20 @@ An upgrade run ends with one of three values:
 | Status | Meaning |
 |--------|---------|
 | `0` | Everything requested was done, or there was nothing to do |
-| `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, list of upgradable packages could not be read, answer was no) |
+| `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, list of upgradable packages could not be read, file given with `--removal-list` missing, answer was no) |
 | `2` | The run finished, but at least one package failed to upgrade, to be removed or to be configured |
 
 `--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
 if not. `1` also means that the check itself failed (the list of
 upgradable packages could not be read); the error is then printed on
-standard error. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
+standard error.
+
+`--dry-run`, `--list-upgrades` and `--upgrade-check` refresh the package
+lists (`opkg update`) unless `--no-opkg-update` is given, and change
+nothing else; they ignore `--fallback` and `--fallback-hosts` with a
+warning. `--dry-run` lists the packages it would upgrade and remove, also
+in the JSON summary (`removed` holds the names that would be removed) and
+as JSONL events with the status `dryrun`.
 
 Once a real run is confirmed (with `--yes` as soon as the list of upgrades
 is known), it calls `opkg configure`, which finishes packages left
@@ -216,11 +223,19 @@ another-old-package   # trailing comments are fine
 
 - `#` starts a comment, blank lines are ignored.
 - A name that is not installed is skipped silently.
+- A name that occurs twice is removed once.
 - A package on the list is not upgraded first, even when the feed has a
   newer version; it is skipped (reason `to_be_removed`) and removed.
 - Only well-formed names (letters, digits, `+`, `-`, `.`, `_`) are acted on;
   any other line is skipped with a warning in the log.
-- A removal that fails ends the run with status `2`.
+- A removal that fails is tried again as long as the previous pass
+  removed another package, so a package and one that depends on it may be
+  listed in any order. A removal that still fails ends the run with
+  status `2`.
+- A list that exists but cannot be read ends the run with status `2`
+  (failure `removal-list`, reason `unreadable`). A file given with
+  `--removal-list` that does not exist ends the run with status `1` before
+  anything is changed; the default list may be missing.
 
 ---
 

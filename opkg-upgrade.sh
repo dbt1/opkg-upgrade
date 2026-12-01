@@ -27,6 +27,11 @@ LOCK_FILE=${LOCK_FILE:-/var/lock/opkg-upgrade.lock}
 BACKUP_DIR=${BACKUP_DIR:-/tmp/opkg-backup}
 # Packages that left the image: one name per line, '#' starts a comment
 REMOVAL_LIST=${REMOVAL_LIST:-/usr/share/tuxbox/removed-packages}
+# Written only by a real run with --fallback-hosts
+HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
+# Read to find the feed URLs
+OPKG_CONF_DIR=${OPKG_CONF_DIR:-/etc/opkg}
+OPKG_CONF=${OPKG_CONF:-/etc/opkg.conf}
 
 # Thresholds (tune for embedded)
 MIN_FREE_SPACE_KB=${MIN_FREE_SPACE_KB:-10240}   # 10 MB
@@ -48,13 +53,14 @@ SKIP_OPKG_UPDATE=0       # skip opkg update at start
 LIST_ONLY=0              # list upgradable and exit
 CHECK_ONLY=0             # silent check, exit 0=updates 1=none
 PRIORITY_PKGS=""         # upgraded first, in this order
+REMOVAL_LIST_GIVEN=0     # --removal-list was given: the file must exist
 CONFIRMED=0              # the user already agreed to change the system
 LOCK_HELD=0              # this instance owns LOCK_FILE
 CONFIGURE_STATE=""       # result of opkg configure: "", ok, failed, failed_again
 
 FALLBACK_NET=0            # enable soft network remediation for feeds
-FALLBACK_HOSTS=0          # allow writing to /etc/hosts when a resolvable IP is found
-HOSTS_BACKUP_DONE=0       # internal guard to only backup /etc/hosts once
+FALLBACK_HOSTS=0          # allow writing to HOSTS_FILE when a resolvable IP is found
+HOSTS_BACKUP_DONE=0       # internal guard to only backup HOSTS_FILE once
 
 # Collected state
 UPGR_LIST=""         # newline-separated "name|old|new"
@@ -138,6 +144,49 @@ log_dbg() {
   fi
 }
 
+# Error and warning lines that the console should show as well: the log
+# functions write to the log file only. --quiet keeps them off the
+# console, except for --upgrade-check, whose status alone cannot tell a
+# failed check from "no upgrades".
+console_err() {
+  log_err "$*"
+  if [ "$QUIET" -eq 0 ] || [ "$CHECK_ONLY" -eq 1 ]; then
+    printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
+  fi
+}
+
+console_warn() {
+  log_warn "$*"
+  [ "$QUIET" -eq 0 ] && printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
+  return 0
+}
+
+# awk functions that escape a JSON string: backslash, double quote and the
+# control characters below 0x20. Call init_esc() in BEGIN.
+JSON_ESC_AWK='
+function init_esc(   i) {
+  for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+}
+function esc(s,   out, i, c) {
+  out = ""
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\\") out = out "\\\\"
+    else if (c == "\"") out = out "\\\""
+    else if (c in ctl) out = out ctl[c]
+    else out = out c
+  }
+  return out
+}
+'
+
+# json_escape VALUE : VALUE as the inside of a JSON string
+json_escape() {
+  printf '%s\n' "$1" | awk "$JSON_ESC_AWK"'
+    BEGIN { init_esc() }
+    { printf "%s%s", (NR > 1 ? "\\n" : ""), esc($0) }'
+}
+
 emit_jsonl() {
   # Emits a single JSON line event if --jsonl is active
   if [ "$JSONL_STREAM" -eq 1 ]; then
@@ -146,7 +195,7 @@ emit_jsonl() {
     for kv in "$@"; do
       key=${kv%%=*}
       val=${kv#*=}
-      esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      esc=$(json_escape "$val")
       if [ $first -eq 0 ]; then printf ','; fi
       printf '"%s":"%s"' "$key" "$esc"
       first=0
@@ -405,8 +454,8 @@ check_network() {
 
 list_feed_urls() {
   files=""
-  [ -d /etc/opkg ] && files="$files /etc/opkg/*.conf"
-  [ -f /etc/opkg.conf ] && files="$files /etc/opkg.conf"
+  [ -d "$OPKG_CONF_DIR" ] && files="$files $OPKG_CONF_DIR/*.conf"
+  [ -f "$OPKG_CONF" ] && files="$files $OPKG_CONF"
   [ -z "$files" ] && return 0
   # shellcheck disable=SC2086
   awk '
@@ -447,19 +496,21 @@ resolve_host_ip() {
   return 1
 }
 
+# Splits with parameter expansion, so IFS stays as it is for the caller.
 validate_ipv4() {
   ip=$1
   case "$ip" in
-    ''|*[!0-9.]*) return 1 ;;
+    ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
   esac
   octets=0
-  IFS='.'
-  for octet in $ip; do
+  rest=$ip.
+  while [ -n "$rest" ]; do
+    octet=${rest%%.*}
+    rest=${rest#*.}
     octets=$((octets + 1))
     [ "$octets" -gt 4 ] && return 1
-    [ -z "$octet" ] && return 1
+    [ ${#octet} -gt 3 ] && return 1
     [ "$octet" -gt 255 ] && return 1
-    [ "$octet" -lt 0 ] && return 1
   done
   [ "$octets" -eq 4 ]
 }
@@ -467,7 +518,7 @@ validate_ipv4() {
 ensure_hosts_entry() {
   ip=$1
   h=$2
-  hosts=/etc/hosts
+  hosts=$HOSTS_FILE
 
   if ! validate_ipv4 "$ip"; then
     log_warn "Invalid IPv4 address: $ip"
@@ -550,16 +601,16 @@ check_feeds_network() {
       if [ "$FALLBACK_HOSTS" -eq 1 ]; then
         if ensure_hosts_entry "$ip" "$host_only"; then
           if http_head_ok "$url"; then
-            log_info "Success after /etc/hosts remediation for $host_only"
+            log_info "Success after $HOSTS_FILE remediation for $host_only"
             fixed=$((fixed+1))
           else
-            log_warn "Still unreachable after /etc/hosts remediation: $url"
+            log_warn "Still unreachable after $HOSTS_FILE remediation: $url"
           fi
         else
-          log_warn "Could not add /etc/hosts entry for $host_only"
+          log_warn "Could not add $HOSTS_FILE entry for $host_only"
         fi
       else
-        log_warn "Skipping /etc/hosts write (enable with --fallback-hosts). Try: echo \"$ip $host_only\" >> /etc/hosts"
+        log_warn "Skipping $HOSTS_FILE write (enable with --fallback-hosts). Try: echo \"$ip $host_only\" >> $HOSTS_FILE"
       fi
     else
       log_warn "Unable to resolve $host_only via ping/getent (no IP)."
@@ -665,10 +716,7 @@ parse_list_upgradable() {
   # Without the list nothing can be decided; an empty list would end the
   # run as "up to date" (or --upgrade-check as "no upgrades").
   if [ $rc -ne 0 ]; then
-    log_err "opkg list-upgradable failed (rc=$rc)."
-    if [ "$CHECK_ONLY" -eq 1 ] || [ "$QUIET" -eq 0 ]; then
-      printf '%s: opkg list-upgradable failed (rc=%s).\n' "$SCRIPT_NAME" "$rc" >&2
-    fi
+    console_err "opkg list-upgradable failed (rc=$rc)."
     exit 1
   fi
   [ "$DEBUG" -eq 1 ] && [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
@@ -954,13 +1002,24 @@ EOF
 # Reads the names of REMOVAL_LIST into RM_WANTED, before the upgrades, so
 # that the upgrade loop can leave them out. Only well-formed names
 # (letters, digits, '+', '-', '.', '_', starting with a letter or digit)
-# are kept; other lines are skipped with a warning.
+# are kept; other lines are skipped with a warning. The default list may
+# be missing; a list given with --removal-list must exist, and a list that
+# exists must be readable.
 read_removal_list() {
   RM_WANTED=""
-  [ -f "$REMOVAL_LIST" ] || { log_dbg "No removal list at $REMOVAL_LIST"; return 0; }
-  if [ ! -r "$REMOVAL_LIST" ]; then
-    log_warn "Cannot read removal list $REMOVAL_LIST"
+  if [ ! -e "$REMOVAL_LIST" ]; then
+    if [ "$REMOVAL_LIST_GIVEN" -eq 1 ]; then
+      console_err "Removal list $REMOVAL_LIST does not exist."
+      exit 1
+    fi
+    log_dbg "No removal list at $REMOVAL_LIST"
     return 0
+  fi
+  if [ ! -f "$REMOVAL_LIST" ] || [ ! -r "$REMOVAL_LIST" ]; then
+    log_err "Cannot read removal list $REMOVAL_LIST; it is not applied."
+    append_nl FAILED_LIST "removal-list|||unreadable"
+    emit_jsonl event=remove package=removal-list status=fail reason=unreadable
+    return 1
   fi
 
   rm_wanted=""
@@ -1011,10 +1070,18 @@ process_removals() {
 
   [ -z "$rm_todo" ] && return 0
   log_info "Packages to remove (no longer part of the image): $rm_todo"
+  if [ "$QUIET" -eq 0 ]; then
+    printf '\nTo be removed (no longer part of the image):\n'
+    for rm_name in $rm_todo; do
+      printf '  - %s\n' "$rm_name"
+    done
+  fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
     for rm_name in $rm_todo; do
       log_info "[dry-run] Would remove $rm_name"
+      append_nl REMOVED_LIST "$rm_name"
+      emit_jsonl event=remove package="$rm_name" status=dryrun
     done
     return 0
   fi
@@ -1022,66 +1089,85 @@ process_removals() {
   confirm_or_exit "Remove these packages?"
   finish_interrupted
 
-  for rm_name in $rm_todo; do
-    out=$(opkg remove "$rm_name" 2>&1)
-    rc=$?
-    printf '%s\n' "$out" >>"$LOG_FILE"
-    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
-    if [ $rc -eq 0 ]; then
-      log_info "Removed: $rm_name"
-      append_nl REMOVED_LIST "$rm_name"
-      emit_jsonl event=remove package="$rm_name" status=ok
-    else
-      log_err "FAILED to remove: $rm_name (rc=$rc)"
-      append_nl FAILED_LIST "${rm_name}|||remove_failed"
-      emit_jsonl event=remove package="$rm_name" status=fail
-    fi
+  # opkg refuses to remove a package that an installed one depends on, so
+  # the order of the list would matter. Failed removals are tried again
+  # while the previous pass removed at least one package. Only the output
+  # of the last attempts is shown, because the GUI reads any "Collected
+  # errors:" on stdout as a failed run.
+  rm_left=$rm_todo
+  while [ -n "$rm_left" ]; do
+    rm_failed=""
+    rm_fail_out=""
+    rm_progress=0
+    for rm_name in $rm_left; do
+      out=$(opkg remove "$rm_name" 2>&1)
+      rc=$?
+      printf '%s\n' "$out" >>"$LOG_FILE"
+      if [ $rc -eq 0 ]; then
+        [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+        log_info "Removed: $rm_name"
+        append_nl REMOVED_LIST "$rm_name"
+        emit_jsonl event=remove package="$rm_name" status=ok
+        rm_progress=1
+      else
+        log_info "Removal of $rm_name failed (rc=$rc)."
+        rm_failed="${rm_failed:+$rm_failed }$rm_name"
+        rm_fail_out="$rm_fail_out$out$NL"
+      fi
+    done
+    rm_left=$rm_failed
+    [ "$rm_progress" -eq 1 ] || break
   done
+
+  [ -z "$rm_left" ] && return 0
+  [ "$QUIET" -eq 0 ] && printf '%s' "$rm_fail_out"
+  for rm_name in $rm_left; do
+    log_err "FAILED to remove: $rm_name"
+    append_nl FAILED_LIST "${rm_name}|||remove_failed"
+    emit_jsonl event=remove package="$rm_name" status=fail
+  done
+  return 1
 }
 
 ###############################################################################
 # JSON summary
 ###############################################################################
 
+# json_records LIST KEYS : the JSON objects for the '|'-separated lines of
+# LIST, one key of KEYS per field. The name (first key) takes the fields
+# the other keys leave over, so a '|' in it does not shift the rest.
+json_records() {
+  [ -z "$1" ] && return 0
+  printf '%s\n' "$1" | awk -F'|' -v keys="$2" "$JSON_ESC_AWK"'
+    BEGIN { init_esc(); nk = split(keys, k, " ") }
+    $0 == "" { next }
+    {
+      last = NF - nk + 1
+      if (last < 1) last = 1
+      name = $1
+      for (i = 2; i <= last; i++) name = name "|" $i
+      printf "%s{\"%s\":\"%s\"", (n++ ? "," : ""), k[1], esc(name)
+      for (j = 2; j <= nk; j++) printf ",\"%s\":\"%s\"", k[j], esc($(last + j - 1))
+      printf "}"
+    }'
+}
+
+# json_strings LIST : the lines of LIST as JSON strings, comma-separated
+json_strings() {
+  [ -z "$1" ] && return 0
+  printf '%s\n' "$1" | awk "$JSON_ESC_AWK"'
+    BEGIN { init_esc() }
+    $0 == "" { next }
+    { printf "%s\"%s\"", (n++ ? "," : ""), esc($0) }'
+}
+
 print_json_summary() {
-  printf '{'
-  printf '"upgraded":['
-  first=1
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; new=${rest##*|}
-    if [ $first -eq 0 ]; then printf ','; fi
-    printf '{"name":"%s","from":"%s","to":"%s"}' "$pkg" "$old" "$new"
-    first=0
-  done <<EOF
-$UPGRADED_LIST
-EOF
-  printf '],'
-
-  printf '"failed":['
-  first=1
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    pkg=${line%%|*}; rest=${line#*|}; old=${rest%%|*}; rest=${rest#*|}; new=${rest%%|*}; reason=${rest##*|}
-    if [ $first -eq 0 ]; then printf ','; fi
-    printf '{"name":"%s","from":"%s","to":"%s","reason":"%s"}' "$pkg" "$old" "$new" "$reason"
-    first=0
-  done <<EOF
-$FAILED_LIST
-EOF
-  printf '],'
-
-  printf '"skipped":['
-  first=1
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
-    if [ $first -eq 0 ]; then printf ','; fi
-    printf '{"name":"%s","to":"%s","reason":"%s"}' "$pkg" "$new" "$reason"
-    first=0
-  done <<EOF
-$SKIPPED_LIST
-EOF
+  printf '{"upgraded":['
+  json_records "$UPGRADED_LIST" "name from to"
+  printf '],"failed":['
+  json_records "$FAILED_LIST" "name from to reason"
+  printf '],"skipped":['
+  json_records "$SKIPPED_LIST" "name to reason"
   printf '],'
 
   ucnt=0; fcnt=0; scnt=0
@@ -1091,24 +1177,17 @@ EOF
   printf '"summary":{"upgraded":%s,"failed":%s,"skipped":%s},' "$ucnt" "$fcnt" "$scnt"
 
   if [ -n "$TRANSACTION_ID" ]; then
-    printf '"transaction":{"id":"%s","backup_dir":"%s"},' "$TRANSACTION_ID" "$BACKUP_DIR"
+    printf '"transaction":{"id":"%s","backup_dir":"%s"},' \
+      "$(json_escape "$TRANSACTION_ID")" "$(json_escape "$BACKUP_DIR")"
   fi
 
   host=$(uname -n 2>/dev/null || echo unknown)
-  printf '"meta":{"host":"%s","script":"%s","version":"%s"}' "$host" "$SCRIPT_NAME" "$SCRIPT_VERSION"
+  printf '"meta":{"host":"%s","script":"%s","version":"%s"}' \
+    "$(json_escape "$host")" "$(json_escape "$SCRIPT_NAME")" "$(json_escape "$SCRIPT_VERSION")"
 
   printf ',"removed":['
-  first=1
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    if [ $first -eq 0 ]; then printf ','; fi
-    printf '"%s"' "$line"
-    first=0
-  done <<EOF
-$REMOVED_LIST
-EOF
-  printf ']'
-  printf '}\n'
+  json_strings "$REMOVED_LIST"
+  printf ']}\n'
 }
 
 ###############################################################################
@@ -1122,10 +1201,14 @@ $SCRIPT_NAME v$SCRIPT_VERSION - Robust opkg upgrader with backup/rollback
 Usage: $SCRIPT_NAME [options]
   -V, --version           Show version and exit
   -y, --yes               Non-interactive (assume yes)
-  -n, --dry-run           Do not change anything; show what would be done
+  -n, --dry-run           Show what would be upgraded and removed
   -u, --upgrade-check     Check if upgrades are available (exit 0=yes,
                           1=no or the check failed)
   -l, --list-upgrades     List upgradable packages and exit
+                          These three modes refresh the package lists
+                          (opkg update) unless --no-opkg-update is given
+                          and change nothing else; they ignore --fallback
+                          and --fallback-hosts.
   -q, --quiet             Suppress console output (still logs to file)
   -d, --debug             Verbose debug logging
   -j, --json              Print JSON summary at the end
@@ -1145,7 +1228,7 @@ Usage: $SCRIPT_NAME [options]
       --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
       --min-mem  KB       Minimum MemAvailable (default: $MIN_FREE_MEMORY_KB)
       --fallback          Enable network remediation (probe feeds, attempt IP resolution)
-      --fallback-hosts    Additionally allow adding entries to /etc/hosts (with backup)
+      --fallback-hosts    Additionally allow adding entries to $HOSTS_FILE (with backup)
   -h, --help              Show this help
 
 Exit status of an upgrade run:
@@ -1193,7 +1276,7 @@ parse_args() {
       --allow-kmods) SKIP_KMOD=0; shift ;;
       --no-recommends) NO_RECOMMENDS=1; shift ;;
       --priority) PRIORITY_PKGS="$2"; shift 2 ;;
-      --removal-list) REMOVAL_LIST="$2"; shift 2 ;;
+      --removal-list) REMOVAL_LIST="$2"; REMOVAL_LIST_GIVEN=1; shift 2 ;;
       --fallback) FALLBACK_NET=1; shift ;;
       --fallback-hosts) FALLBACK_NET=1; FALLBACK_HOSTS=1; shift ;;
       --log-file) LOG_FILE="$2"; shift 2 ;;
@@ -1245,6 +1328,14 @@ main() {
   [ "$BACKUP_ENABLED" -eq 1 ] && log_info "Backups enabled (dir: $BACKUP_DIR)"
   [ "$ALLOW_DOWNGRADES" -eq 1 ] && log_warn "Downgrades allowed"
   [ "$SKIP_KMOD" -eq 1 ] && log_info "Kernel/kmod auto-upgrades are disabled (use --allow-kmods to enable)"
+  [ "$NO_RECOMMENDS" -eq 1 ] && log_info "Recommended packages are not installed (--no-recommends)"
+  # Read-only modes must not write the hosts file.
+  if [ "$FALLBACK_NET" -eq 1 ] &&
+     { [ "$DRY_RUN" -eq 1 ] || [ "$LIST_ONLY" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; }; then
+    console_warn "--fallback and --fallback-hosts are ignored in read-only modes."
+    FALLBACK_NET=0
+    FALLBACK_HOSTS=0
+  fi
 
   # Root first: a non-root caller must not create or remove the lock file.
   ensure_root

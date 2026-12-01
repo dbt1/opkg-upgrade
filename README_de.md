@@ -193,15 +193,20 @@ Ein Upgrade-Lauf endet mit einem von drei Werten:
 | Status | Bedeutung |
 |--------|-----------|
 | `0` | Alles Angeforderte wurde erledigt, oder es gab nichts zu tun |
-| `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Liste der aktualisierbaren Pakete nicht lesbar, Antwort war Nein) |
+| `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Liste der aktualisierbaren Pakete nicht lesbar, mit `--removal-list` angegebene Datei fehlt, Antwort war Nein) |
 | `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert, entfernt oder konfiguriert werden |
 
 `--upgrade-check` behält seine eigene Bedeutung: `0`, wenn Updates
 verfügbar sind, `1`, wenn nicht. `1` bedeutet auch, dass die Prüfung
 selbst fehlgeschlagen ist (die Liste der aktualisierbaren Pakete war nicht
 lesbar); der Fehler steht dann auf der Standardfehlerausgabe.
-`--dry-run`, `--list-upgrades` und
-`--upgrade-check` ändern nichts.
+
+`--dry-run`, `--list-upgrades` und `--upgrade-check` aktualisieren die
+Paketlisten (`opkg update`), außer mit `--no-opkg-update`, und ändern
+sonst nichts; `--fallback` und `--fallback-hosts` ignorieren sie mit einer
+Warnung. `--dry-run` nennt die Pakete, die es aktualisieren und entfernen
+würde, auch in der JSON-Zusammenfassung (`removed` enthält die Namen, die
+entfernt würden) und als JSONL-Ereignisse mit dem Status `dryrun`.
 
 Sobald ein echter Lauf bestätigt ist (mit `--yes`, sobald die Liste der
 Updates feststeht), ruft er `opkg configure` auf; das schließt Pakete ab,
@@ -243,12 +248,21 @@ weiteres-altes-paket   # Kommentare am Zeilenende sind erlaubt
 
 - `#` beginnt einen Kommentar, Leerzeilen werden ignoriert.
 - Ein Name, der nicht installiert ist, wird ohne Meldung übergangen.
+- Ein Name, der zweimal vorkommt, wird einmal entfernt.
 - Ein Paket aus der Liste wird vorher nicht aktualisiert, auch wenn der
   Feed eine neuere Version hat; es wird übersprungen (Grund
   `to_be_removed`) und entfernt.
 - Nur wohlgeformte Namen (Buchstaben, Ziffern, `+`, `-`, `.`, `_`) werden
   verarbeitet; jede andere Zeile wird mit einer Warnung im Log übersprungen.
-- Eine fehlgeschlagene Entfernung beendet den Lauf mit Status `2`.
+- Eine fehlgeschlagene Entfernung wird erneut versucht, solange der
+  vorige Durchgang ein anderes Paket entfernt hat; ein Paket und eines,
+  das von ihm abhängt, dürfen also in beliebiger Reihenfolge stehen. Eine
+  Entfernung, die weiterhin fehlschlägt, beendet den Lauf mit Status `2`.
+- Eine Liste, die vorhanden, aber nicht lesbar ist, beendet den Lauf mit
+  Status `2` (Fehler `removal-list`, Grund `unreadable`). Eine mit
+  `--removal-list` angegebene Datei, die nicht existiert, beendet den Lauf
+  mit Status `1`, bevor etwas geändert wird; die Standardliste darf
+  fehlen.
 
 ---
 

@@ -11,6 +11,9 @@
 #                   as an orphaned dependency, prints opkg's lines for it
 #                   and drops OTHER from installed
 #   fail-remove     names for which "opkg remove" fails, one per line
+#   remove-blocked-by  lines "NAME OTHER": "opkg remove NAME" fails while
+#                   OTHER is installed (OTHER depends on NAME); a removal
+#                   that succeeds drops the name from installed
 #   fail-update     if present, "opkg update" fails
 #   delay-update    seconds "opkg update" waits before it answers
 #   fail-configure  if present, "opkg configure" fails
@@ -88,6 +91,16 @@ case "$cmd" in
         echo "Collected errors:"
         echo " * $cmd of $p failed."
         rc=1
+      elif [ "$cmd" = remove ] && [ -f "$d/remove-blocked-by" ] &&
+           dep=$(awk -v p="$p" '$1 == p { print $2 }' "$d/remove-blocked-by") &&
+           [ -n "$dep" ] && listed installed "$dep"; then
+        echo "Collected errors:"
+        echo " * print_dependents_warning: Package $p is depended upon by packages:"
+        echo " * print_dependents_warning: 	$dep"
+        rc=1
+      elif [ "$cmd" = remove ] && [ -f "$d/installed" ]; then
+        grep -Fvx -- "$p" "$d/installed" >"$d/installed.new"
+        mv "$d/installed.new" "$d/installed"
       elif [ "$cmd" = upgrade ] && [ -f "$d/upgrade-removes" ]; then
         for other in $(awk -v p="$p" '$1 == p { print $2 }' "$d/upgrade-removes"); do
           echo "$other was autoinstalled and is now orphaned, will remove"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double for getent: every host resolves to 192.0.2.10 (a
+# documentation address), nothing is sent.
+echo "192.0.2.10      STREAM ${2:-host}"

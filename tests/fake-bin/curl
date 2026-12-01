@@ -1,3 +1,12 @@
 #!/bin/sh
-# Test double for curl: every feed URL answers, nothing is sent.
+# Test double for curl: every feed URL answers, nothing is sent. A host
+# named in $FAKE_OPKG_DIR/feeds-down (one per line) answers only once
+# $HOSTS_FILE has an entry for it.
+for a in "$@"; do url=$a; done
+host=${url#*://}; host=${host%%/*}; host=${host%%:*}
+d=${FAKE_OPKG_DIR:-}
+if [ -n "$d" ] && [ -f "$d/feeds-down" ] && grep -Fqx -- "$host" "$d/feeds-down"; then
+  [ -f "${HOSTS_FILE:-}" ] && awk -v h="$host" '$2 == h { f = 1 } END { exit !f }' "$HOSTS_FILE" && exit 0
+  exit 7
+fi
 exit 0
