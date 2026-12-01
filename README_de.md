@@ -169,6 +169,13 @@ sein Name wohlgeformt ist (Buchstaben, Ziffern, `+`, `-`, `.`, `_`, am
 Anfang ein Buchstabe oder eine Ziffer); jede andere Zeile wird mit einer
 Warnung im Log übersprungen.
 
+Ein Paket, dessen Feed-Version älter ist als die installierte, wird
+übersprungen (Grund `downgrade_prevented`); mit `--allow-downgrades`
+installiert der Upgrader es stattdessen mit
+`opkg install --force-downgrade`. Ein Paket, das opkg beim Aktualisieren
+eines anderen entfernt hat (eine verwaiste Abhängigkeit), wird danach
+nicht mehr aktualisiert (Grund `removed_by_opkg`).
+
 Ein Image, das ohne empfohlene Pakete gebaut wurde, behält seinen
 Paketbestand bei Upgrades nur, wenn opkg es gesagt bekommt: opkg
 installiert zu jedem Paket, das es aktualisiert, die fehlenden
@@ -236,6 +243,9 @@ weiteres-altes-paket   # Kommentare am Zeilenende sind erlaubt
 
 - `#` beginnt einen Kommentar, Leerzeilen werden ignoriert.
 - Ein Name, der nicht installiert ist, wird ohne Meldung übergangen.
+- Ein Paket aus der Liste wird vorher nicht aktualisiert, auch wenn der
+  Feed eine neuere Version hat; es wird übersprungen (Grund
+  `to_be_removed`) und entfernt.
 - Nur wohlgeformte Namen (Buchstaben, Ziffern, `+`, `-`, `.`, `_`) werden
   verarbeitet; jede andere Zeile wird mit einer Warnung im Log übersprungen.
 - Eine fehlgeschlagene Entfernung beendet den Lauf mit Status `2`.

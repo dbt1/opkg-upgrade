@@ -148,6 +148,12 @@ A package named by `opkg list-upgradable` is acted on only when its name
 is well-formed (letters, digits, `+`, `-`, `.`, `_`, starting with a
 letter or digit); any other line is skipped with a warning in the log.
 
+A package whose feed version is lower than the installed one is skipped
+(reason `downgrade_prevented`); with `--allow-downgrades` the upgrader
+installs it with `opkg install --force-downgrade` instead. A package that
+opkg removed while it upgraded another one (an orphaned dependency) is
+not upgraded afterwards (reason `removed_by_opkg`).
+
 An image built without recommended packages keeps its package set under
 upgrades only if opkg is told so: opkg installs the missing recommendations
 of every package it upgrades. With `--no-recommends`, each call that
@@ -210,6 +216,8 @@ another-old-package   # trailing comments are fine
 
 - `#` starts a comment, blank lines are ignored.
 - A name that is not installed is skipped silently.
+- A package on the list is not upgraded first, even when the feed has a
+  newer version; it is skipped (reason `to_be_removed`) and removed.
 - Only well-formed names (letters, digits, `+`, `-`, `.`, `_`) are acted on;
   any other line is skipped with a warning in the log.
 - A removal that fails ends the run with status `2`.

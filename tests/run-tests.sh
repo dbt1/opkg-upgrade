@@ -54,6 +54,10 @@ test_json_summary_has_removed
 test_no_recommends_flag
 test_recommends_default_unchanged
 test_no_recommends_on_forced_downgrade
+test_downgrade_retry_after_status_0
+test_refused_downgrade_is_skipped
+test_package_removed_by_opkg_is_not_upgraded
+test_package_to_be_removed_is_not_upgraded
 test_no_recommends_only_on_installing_calls
 test_wrapper_passes_no_recommends
 test_wrapper_passes_priority
@@ -597,6 +601,59 @@ test_no_recommends_on_forced_downgrade() {
   calls=";$(calls_lines)"
   expect_contains "calls" ";install --force-downgrade a;" "$calls"
   grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option in a default run: $(calls_lines)"
+}
+
+test_downgrade_retry_after_status_0() {
+  # opkg 0.5.0 refuses a downgrade with status 0.
+  upgradable a b
+  refuse_downgrade a
+  run_upgrader -y --allow-downgrades --json
+  expect_rc 0
+  expect_eq "install calls" "--force-downgrade a" "$(calls_for install)"
+  j=$(json_line)
+  expect_contains "json" '"upgraded":[{"name":"a","from":"1.0","to":"1.1"},{"name":"b","from":"1.0","to":"1.1"}],' "$j"
+  # The refused first attempt is not shown when the retry succeeded.
+  grep -q 'Not downgrading' "$T/out" && fail "output of the refused attempt on stdout"
+  grep -q 'Not downgrading package a' "$LOG_FILE" || fail "output of the refused attempt not in the log"
+}
+
+test_refused_downgrade_is_skipped() {
+  upgradable a b
+  refuse_downgrade a
+  run_upgrader -y --json
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  j=$(json_line)
+  expect_contains "json" '"upgraded":[{"name":"b","from":"1.0","to":"1.1"}],' "$j"
+  expect_contains "json" '"failed":[],' "$j"
+  expect_contains "json" '"skipped":[{"name":"a","to":"1.1","reason":"downgrade_prevented"}],' "$j"
+}
+
+test_package_removed_by_opkg_is_not_upgraded() {
+  upgradable image-content old-dep c
+  installed image-content old-dep c
+  printf 'image-content old-dep\n' >"$T/opkg/upgrade-removes"
+  run_upgrader -y --json --jsonl
+  expect_rc 0
+  expect_eq "upgrade calls" "image-content c" "$(calls_for upgrade)"
+  j=$(json_line)
+  expect_contains "json" '"failed":[],' "$j"
+  expect_contains "json" '{"name":"old-dep","to":"1.1","reason":"removed_by_opkg"}' "$j"
+  grep -Fqx '{"event":"skip","package":"old-dep","new":"1.1","reason":"removed_by_opkg"}' "$T/out" ||
+    fail "no jsonl skip event for old-dep"
+}
+
+test_package_to_be_removed_is_not_upgraded() {
+  upgradable a old-a b
+  installed a old-a b
+  removal_list old-a
+  run_upgrader -y --json
+  expect_rc 0
+  expect_eq "upgrade calls" "a b" "$(calls_for upgrade)"
+  expect_eq "remove calls" "old-a" "$(calls_for remove)"
+  j=$(json_line)
+  expect_contains "json" '{"name":"old-a","to":"1.1","reason":"to_be_removed"}' "$j"
+  expect_contains "json" '"removed":["old-a"]' "$j"
 }
 
 test_no_recommends_only_on_installing_calls() {

@@ -63,6 +63,8 @@ UPGRADED_LIST=""     # newline-separated "name|old|new"
 FAILED_LIST=""       # newline-separated "name|old|new|reason"
 BACKED_UP_LIST=""    # newline-separated "name|backup_path"
 REMOVED_LIST=""      # newline-separated "name"
+RM_WANTED=""         # space-separated names read from REMOVAL_LIST
+OPKG_REMOVED=""      # space-separated names opkg removed during upgrades
 
 NL='
 '
@@ -755,6 +757,32 @@ order_upgrades() {
     }')
 }
 
+# Remembers the packages opkg removed while it upgraded another one (an
+# orphaned dependency, a replaced package), taken from its
+# "Removing <name> (<version>) from root..." lines.
+note_opkg_removals() {
+  gone=$(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*Removing \([^ ]*\) (.*/\1/p')
+  [ -z "$gone" ] && return 0
+  while IFS= read -r gone_name; do
+    valid_pkg_name "$gone_name" || continue
+    case " $OPKG_REMOVED " in
+      *" $gone_name "*) continue ;;
+    esac
+    OPKG_REMOVED="${OPKG_REMOVED:+$OPKG_REMOVED }$gone_name"
+    log_info "opkg removed $gone_name during this run"
+  done <<EOF
+$gone
+EOF
+}
+
+# skip_upgrade NAME NEW REASON TEXT : records a package of the upgrade list
+# that is left out
+skip_upgrade() {
+  log_info "Skipping $1: $4"
+  append_nl SKIPPED_LIST "$1|$2|$3"
+  emit_jsonl event=skip package="$1" new="$2" reason="$3"
+}
+
 do_upgrade_one() {
   pkg=$1; old=$2; new=$3
   log_info "Upgrading: $pkg ($old -> $new)"
@@ -773,37 +801,48 @@ do_upgrade_one() {
   rec_opt=""
   [ "$NO_RECOMMENDS" -eq 1 ] && rec_opt="--no-install-recommends"
 
-  cmd="upgrade"
-  out=$(opkg $rec_opt $cmd "$pkg" 2>&1)
+  out=$(opkg $rec_opt upgrade "$pkg" 2>&1)
   rc=$?
   printf '%s\n' "$out" >>"$LOG_FILE"
-  [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+  note_opkg_removals "$out"
 
-  if [ $rc -eq 0 ]; then
-    log_info "OK: $pkg"
-    append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
-    emit_jsonl event=finish package="$pkg" status=ok
-    return 0
-  fi
-
+  # opkg 0.5.0 refuses a downgrade with status 0, so the output decides.
+  refused=0
   case "$out" in
-    *"Not downgrading "*|*"forbidden downgrade"*)
-      if [ "$ALLOW_DOWNGRADES" -eq 1 ]; then
-        log_warn "Retry with --force-downgrade for $pkg"
-        out2=$(opkg $rec_opt install --force-downgrade "$pkg" 2>&1)
-        rc2=$?
-        printf '%s\n' "$out2" >>"$LOG_FILE"
-        [ "$QUIET" -eq 0 ] && printf '%s\n' "$out2"
-        if [ $rc2 -eq 0 ]; then
-          log_info "OK (forced downgrade): $pkg"
-          append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
-          emit_jsonl event=finish package="$pkg" status=ok_downgrade
-          return 0
-        fi
-        out=$out2; rc=$rc2
-      fi
-      ;;
+    *"Not downgrading "*|*"forbidden downgrade"*) refused=1 ;;
   esac
+
+  if [ $refused -eq 1 ] && [ "$ALLOW_DOWNGRADES" -eq 1 ]; then
+    log_warn "Retry with --force-downgrade for $pkg"
+    out2=$(opkg $rec_opt install --force-downgrade "$pkg" 2>&1)
+    rc2=$?
+    printf '%s\n' "$out2" >>"$LOG_FILE"
+    note_opkg_removals "$out2"
+    if [ $rc2 -eq 0 ]; then
+      # The refused first attempt stays in the log only.
+      [ "$QUIET" -eq 0 ] && printf '%s\n' "$out2"
+      log_info "OK (forced downgrade): $pkg"
+      append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
+      emit_jsonl event=finish package="$pkg" status=ok_downgrade
+      return 0
+    fi
+    [ "$QUIET" -eq 0 ] && printf '%s\n%s\n' "$out" "$out2"
+    out=$out2; rc=$rc2
+  else
+    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+    if [ $rc -eq 0 ] && [ $refused -eq 1 ]; then
+      log_warn "Skipping $pkg: downgrade prevented"
+      append_nl SKIPPED_LIST "${pkg}|${new}|downgrade_prevented"
+      emit_jsonl event=finish package="$pkg" status=skipped reason=downgrade_prevented
+      return 0
+    fi
+    if [ $rc -eq 0 ]; then
+      log_info "OK: $pkg"
+      append_nl UPGRADED_LIST "${pkg}|${old}|${new}"
+      emit_jsonl event=finish package="$pkg" status=ok
+      return 0
+    fi
+  fi
 
   reason="failed"
   case "$out" in
@@ -815,7 +854,7 @@ do_upgrade_one() {
       reason="cannot_install" ;;
     *"not installed"*)
       reason="not_installed" ;;
-    *"forbidden downgrade"*)
+    *"Not downgrading "*|*"forbidden downgrade"*)
       reason="downgrade_prevented" ;;
   esac
 
@@ -839,6 +878,21 @@ perform_upgrades() {
     rest=${line#*|}
     old=${rest%%|*}
     new=${rest##*|}
+    # Upgrading what the removal list removes afterwards, or what opkg
+    # already removed during an earlier upgrade, would only fail or waste
+    # space.
+    case " $RM_WANTED " in
+      *" $pkg "*)
+        skip_upgrade "$pkg" "$new" to_be_removed "named in the removal list"
+        continue
+        ;;
+    esac
+    case " $OPKG_REMOVED " in
+      *" $pkg "*)
+        skip_upgrade "$pkg" "$new" removed_by_opkg "removed by opkg during this run"
+        continue
+        ;;
+    esac
     if do_upgrade_one "$pkg" "$old" "$new"; then
       :
     else
@@ -870,12 +924,12 @@ EOF
   log_dbg "Processed $count candidate(s), $fail_count failed."
 }
 
-# Removes the installed packages named in REMOVAL_LIST. Runs after the
-# upgrades, so a package an upgrade already replaced is no longer installed
-# and is left alone. Only well-formed names (letters, digits, '+', '-', '.',
-# '_', starting with a letter or digit) are passed to opkg; other lines are
-# skipped with a warning.
-process_removals() {
+# Reads the names of REMOVAL_LIST into RM_WANTED, before the upgrades, so
+# that the upgrade loop can leave them out. Only well-formed names
+# (letters, digits, '+', '-', '.', '_', starting with a letter or digit)
+# are kept; other lines are skipped with a warning.
+read_removal_list() {
+  RM_WANTED=""
   [ -f "$REMOVAL_LIST" ] || { log_dbg "No removal list at $REMOVAL_LIST"; return 0; }
   if [ ! -r "$REMOVAL_LIST" ]; then
     log_warn "Cannot read removal list $REMOVAL_LIST"
@@ -898,6 +952,14 @@ process_removals() {
   done <<EOF
 $rm_entries
 EOF
+  RM_WANTED=$rm_wanted
+}
+
+# Removes the installed packages named in RM_WANTED. Runs after the
+# upgrades, so a package an upgrade already replaced is no longer installed
+# and is left alone.
+process_removals() {
+  rm_wanted=$RM_WANTED
   [ -z "$rm_wanted" ] && return 0
 
   # Without the installed list nothing can be decided; treating every name
@@ -1161,6 +1223,7 @@ main() {
   ensure_root
   check_binaries
   check_resources
+  read_removal_list
   check_network
   check_feeds_network
 
@@ -1228,7 +1291,8 @@ EOF
     exit 0
   fi
 
-  ucnt=0; fcnt=0; rcnt=0
+  ucnt=0; fcnt=0; rcnt=0; skipcnt=0
+  [ -n "$SKIPPED_LIST" ]  && skipcnt=$(printf '%s\n' "$SKIPPED_LIST" | wc -l | awk '{print $1}')
   [ -n "$UPGRADED_LIST" ] && ucnt=$(printf '%s\n' "$UPGRADED_LIST" | wc -l | awk '{print $1}')
   [ -n "$FAILED_LIST" ]   && fcnt=$(printf '%s\n' "$FAILED_LIST"   | wc -l | awk '{print $1}')
   [ -n "$REMOVED_LIST" ]  && rcnt=$(printf '%s\n' "$REMOVED_LIST"  | wc -l | awk '{print $1}')
