@@ -2,10 +2,12 @@
 # system-update: wrapper around opkg-upgrade.sh for the GUI.
 # Changes nothing itself: the upgrader refreshes the feed lists, upgrades
 # the base packages first and applies the removal list, all inside its own
-# lock and free-space checks. This script passes the order on, prints the
-# upgrader's output, then (for a status other than 0) the two lines the GUI
-# reads as a failed run, then one status line, and exits with the upgrader's
-# status (0 done, 1 aborted, 2 finished with failed packages).
+# lock and free-space checks. This script calls it with -y, with
+# --no-recommends (the images are built without recommended packages), the
+# order and the caller's arguments; it prints the upgrader's output, then
+# (for a status other than 0) the two lines the GUI reads as a failed run,
+# then one status line, and exits with the upgrader's status (0 done,
+# 1 aborted, 2 finished with failed packages).
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
 UPGRADER="${SCRIPT_DIR}/opkg-upgrade.sh"
@@ -16,6 +18,22 @@ fi
 PRIORITY="systemd busybox coreutils"
 MSG="System update"
 LOG="${LOG_FILE:-/tmp/opkg-upgrade.log}"
+
+# The log file named in the messages is the one the upgrader writes: the
+# value of --log-file, read the way the upgrader reads its options (the
+# word after an option that takes a value is that value).
+value_of=""
+for arg in "$@"; do
+    if [ -n "$value_of" ]; then
+        [ "$value_of" = --log-file ] && LOG=$arg
+        value_of=""
+        continue
+    fi
+    case "$arg" in
+        --priority|--removal-list|--log-file|--backup-dir|--min-disk|--min-mem)
+            value_of=$arg ;;
+    esac
+done
 
 # gui_error TEXT : the GUI marks a run as failed when a line of the output
 # contains "Collected errors:"; its exit status is not used.
@@ -29,24 +47,27 @@ if [ -z "$UPGRADER" ] || [ ! -x "$UPGRADER" ]; then
     exit 1
 fi
 
-"$UPGRADER" -y --no-recommends --priority "$PRIORITY" "$@"
-rc=$?
-
-case "$rc" in
-    0) ;;
-    2) gui_error "some packages failed, see $LOG" ;;
-    *) gui_error "update aborted, see $LOG" ;;
-esac
+# The upgrader's output passes through awk, which ends an unfinished last
+# line, so that the lines below always start on a line of their own. Its
+# exit status comes back on file descriptor 3; stdin stays the caller's.
+exec 4>&1
+rc=$( { { "$UPGRADER" -y --no-recommends --priority "$PRIORITY" "$@" 3>&- 4>&-
+          echo $? >&3; } |
+        awk '{ print; fflush() }' >&4 3>&-; } 3>&1 )
+exec 4>&-
+[ -n "$rc" ] || rc=1
 
 case "$rc" in
     0)
         printf '\r\033[2K[\033[32mOK\033[0m]\t%s\n' "$MSG"
         ;;
     2)
+        gui_error "some packages failed, see $LOG"
         printf '\r\033[2K[\033[33mWarn\033[0m]\t%s finished, but some packages failed (see %s)\n' \
             "$MSG" "$LOG"
         ;;
     *)
+        gui_error "update aborted, see $LOG"
         printf '\r\033[2K[\033[31mError\033[0m]\t%s ...failed\n' "$MSG"
         ;;
 esac

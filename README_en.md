@@ -203,9 +203,12 @@ exits with the upgrader's status.
 For a status other than `0` the wrapper also prints, after the upgrader's
 output and before the status line, the two lines `Collected errors:` and
 ` * system-update: <text>` (`some packages failed, see <log file>`,
-`update aborted, see <log file>`, or `opkg-upgrade.sh not found`). The
-package manager of the GUI does not use the exit status; it treats a run
-as failed when a line of the output contains `Collected errors:`.
+`update aborted, see <log file>`, or `opkg-upgrade.sh not found`), each
+on a line of its own, also when the upgrader's last line was unfinished.
+The log file named there and in the `[Warn]` line is the one given with
+`--log-file`, else `LOG_FILE` or `/tmp/opkg-upgrade.log`. The package
+manager of the GUI does not use the exit status; it treats a run as
+failed when a line of the output contains `Collected errors:`.
 
 ---
 

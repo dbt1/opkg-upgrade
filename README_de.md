@@ -227,10 +227,13 @@ endet mit dem Status des Upgraders.
 Bei einem Status ungleich `0` gibt der Wrapper außerdem nach der Ausgabe
 des Upgraders und vor der Statuszeile die zwei Zeilen `Collected errors:`
 und ` * system-update: <Text>` aus (`some packages failed, see <Logdatei>`,
-`update aborted, see <Logdatei>` oder `opkg-upgrade.sh not found`). Die
-Paketverwaltung der GUI wertet den Exit-Status nicht aus; sie wertet einen
-Lauf als fehlgeschlagen, wenn eine Zeile der Ausgabe `Collected errors:`
-enthält.
+`update aborted, see <Logdatei>` oder `opkg-upgrade.sh not found`), jede
+auf einer eigenen Zeile, auch wenn die letzte Zeile des Upgraders nicht
+abgeschlossen war. Die dort und in der `[Warn]`-Zeile genannte Logdatei
+ist die mit `--log-file` angegebene, sonst `LOG_FILE` oder
+`/tmp/opkg-upgrade.log`. Die Paketverwaltung der GUI wertet den
+Exit-Status nicht aus; sie wertet einen Lauf als fehlgeschlagen, wenn eine
+Zeile der Ausgabe `Collected errors:` enthält.
 
 ---
 

@@ -83,6 +83,9 @@ test_wrapper_without_upgrader
 test_wrapper_tells_gui_about_abort
 test_wrapper_tells_gui_about_partial_failure
 test_wrapper_tells_gui_about_failed_list
+test_wrapper_names_the_given_log_file
+test_wrapper_gui_lines_start_on_their_own_line
+test_wrapper_keeps_the_terminal_for_the_upgrader
 test_wrapper_ok_adds_no_error_lines
 test_wrapper_error_lines_come_before_status_line
 "
@@ -999,6 +1002,45 @@ test_wrapper_tells_gui_about_failed_list() {
   expect_gui_error "update aborted, see $LOG_FILE"
   expect_contains "status line" "Error" "$(tail -n 1 "$T/out")"
   expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+}
+
+test_wrapper_names_the_given_log_file() {
+  upgradable a b
+  fail_upgrade b
+  run_wrapper --log-file "$T/chosen.log"
+  expect_rc 2
+  expect_gui_error "some packages failed, see $T/chosen.log"
+  expect_contains "status line" "(see $T/chosen.log)" "$(tail -n 1 "$T/out")"
+  [ -s "$T/chosen.log" ] || fail "the upgrader did not write the chosen log file"
+  # A value of another option is not taken for the log file.
+  d=$(stub_wrapper_dir 1)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" --priority --log-file --log-file "$T/x.log" \
+    </dev/null >"$T/out" 2>"$T/err"
+  expect_gui_error "update aborted, see $T/x.log"
+}
+
+test_wrapper_gui_lines_start_on_their_own_line() {
+  d=$(stub_wrapper_dir 1)
+  printf '#!/bin/sh\nprintf "half a line"\nexit 1\n' >"$d/opkg-upgrade.sh"
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 1
+  expect_eq "first two lines" "half a line|Collected errors:|" "$(sed -n '1,2p' "$T/out" | tr '\n' '|')"
+  expect_gui_error "update aborted, see $LOG_FILE"
+  # A last line with a newline gets no blank line after it.
+  d=$(stub_wrapper_dir 2)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 2
+  expect_eq "first two lines" "stub upgrader output|Collected errors:|" "$(sed -n '1,2p' "$T/out" | tr '\n' '|')"
+}
+
+test_wrapper_keeps_the_terminal_for_the_upgrader() {
+  command -v script >/dev/null 2>&1 || return 0
+  d=$(stub_wrapper_dir 0)
+  printf '#!/bin/sh\n[ -t 0 ] && echo "stdin is a terminal"\nexit 0\n' >"$d/opkg-upgrade.sh"
+  printf '\n' | PATH="$RUN_PATH" $TIMEOUT script -qec "$SHELL_CMD $d/system-update" /dev/null >"$T/out" 2>"$T/err"
+  grep -q 'stdin is a terminal' "$T/out" || fail "the upgrader lost the terminal: $(cat "$T/out")"
 }
 
 test_wrapper_ok_adds_no_error_lines() {
