@@ -133,10 +133,70 @@ opkg-upgrade --jsonl
 | `--keep-backups`      |       | Keep backups |
 | `--allow-downgrades`  |       | Allow downgrades |
 | `--allow-kmods`       |       | Kernel/kmod updates |
+| `--priority "<names>"` |      | Upgrade these packages first, in the given order |
+| `--removal-list <FILE>` |     | Remove the installed packages named in FILE |
 | `--log-file <FILE>`   |       | Set log file |
 | `--backup-dir <DIR>`  |       | Backup directory |
 | `--min-disk <KB>`     |       | Minimum overlay storage |
 | `--min-mem <KB>`      |       | Minimum RAM |
+
+Kernel and kmod packages (`kernel`, `kernel-*`, `kmod-*`) are skipped
+unless `--allow-kmods` is given.
+
+---
+
+## Exit status
+
+An upgrade run ends with one of three values:
+
+| Status | Meaning |
+|--------|---------|
+| `0` | Everything requested was done, or there was nothing to do |
+| `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, answer was no) |
+| `2` | The run finished, but at least one package failed to upgrade or to be removed |
+
+`--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
+if not. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
+
+Every run starts with `opkg configure`, which finishes packages left
+unconfigured by an interrupted run. A failure there is logged as a warning
+and does not stop the run.
+
+The wrapper `system-update` runs `opkg-upgrade.sh -y --priority "systemd
+busybox coreutils"` and prints one status line (`[OK]`, `[Warn]` for
+status `2`, `[Error]` otherwise). It exits with the upgrader's status.
+
+---
+
+## Removal list
+
+Packages that are no longer part of the image are removed after the
+upgrades. They are named in `/usr/share/tuxbox/removed-packages` (another
+file with `--removal-list <FILE>`):
+
+```
+# one package name per line
+old-package
+another-old-package   # trailing comments are fine
+```
+
+- `#` starts a comment, blank lines are ignored.
+- A name that is not installed is skipped silently.
+- Only well-formed names (letters, digits, `+`, `-`, `.`, `_`) are acted on;
+  any other line is skipped with a warning in the log.
+- A removal that fails ends the run with status `2`.
+
+---
+
+## Tests
+
+```bash
+sh tests/run-tests.sh
+```
+
+The tests use fakes for `opkg` and run each script under `sh`, `dash` and
+BusyBox `ash`, as far as they are installed. They need no root and write
+only to a temporary directory.
 
 ---
 
@@ -161,7 +221,8 @@ $ opkg-upgrade --yes --json
   ],
   "failed": [],
   "skipped": [],
-  "meta": {"version": "2.0.2"}
+  "meta": {"version": "2.0.2"},
+  "removed": []
 }
 ```
 

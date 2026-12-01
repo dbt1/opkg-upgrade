@@ -153,10 +153,71 @@ opkg-upgrade --jsonl
 | `--keep-backups`      |      | Backups behalten |
 | `--allow-downgrades`  |      | Downgrades erlauben |
 | `--allow-kmods`       |      | Kernel/kmod-Updates |
+| `--priority "<Namen>"` |     | Diese Pakete zuerst aktualisieren, in der angegebenen Reihenfolge |
+| `--removal-list <FILE>` |    | Die in FILE genannten installierten Pakete entfernen |
 | `--log-file <FILE>`   |      | Log-Datei setzen |
 | `--backup-dir <DIR>`  |      | Backup-Verzeichnis |
 | `--min-disk <KB>`     |      | Mindest-Overlay-Speicher |
 | `--min-mem <KB>`      |      | Mindest-RAM |
+
+Kernel- und kmod-Pakete (`kernel`, `kernel-*`, `kmod-*`) werden
+übersprungen, solange `--allow-kmods` nicht angegeben ist.
+
+---
+
+## Exit-Status
+
+Ein Upgrade-Lauf endet mit einem von drei Werten:
+
+| Status | Bedeutung |
+|--------|-----------|
+| `0` | Alles Angeforderte wurde erledigt, oder es gab nichts zu tun |
+| `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Antwort war Nein) |
+| `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert oder entfernt werden |
+
+`--upgrade-check` behält seine eigene Bedeutung: `0`, wenn Updates
+verfügbar sind, `1`, wenn nicht. `--dry-run`, `--list-upgrades` und
+`--upgrade-check` ändern nichts.
+
+Jeder Lauf beginnt mit `opkg configure`; das schließt Pakete ab, die ein
+unterbrochener Lauf unkonfiguriert hinterlassen hat. Ein Fehler dabei wird
+als Warnung protokolliert und stoppt den Lauf nicht.
+
+Der Wrapper `system-update` ruft `opkg-upgrade.sh -y --priority "systemd
+busybox coreutils"` auf und gibt eine Statuszeile aus (`[OK]`, `[Warn]` bei
+Status `2`, sonst `[Error]`). Er endet mit dem Status des Upgraders.
+
+---
+
+## Entfernungsliste
+
+Pakete, die nicht mehr zum Image gehören, werden nach den Upgrades
+entfernt. Sie stehen in `/usr/share/tuxbox/removed-packages` (mit
+`--removal-list <FILE>` eine andere Datei):
+
+```
+# ein Paketname pro Zeile
+altes-paket
+weiteres-altes-paket   # Kommentare am Zeilenende sind erlaubt
+```
+
+- `#` beginnt einen Kommentar, Leerzeilen werden ignoriert.
+- Ein Name, der nicht installiert ist, wird ohne Meldung übergangen.
+- Nur wohlgeformte Namen (Buchstaben, Ziffern, `+`, `-`, `.`, `_`) werden
+  verarbeitet; jede andere Zeile wird mit einer Warnung im Log übersprungen.
+- Eine fehlgeschlagene Entfernung beendet den Lauf mit Status `2`.
+
+---
+
+## Tests
+
+```bash
+sh tests/run-tests.sh
+```
+
+Die Tests verwenden Attrappen für `opkg` und führen jedes Skript unter
+`sh`, `dash` und BusyBox `ash` aus, soweit installiert. Sie brauchen kein
+root und schreiben nur in ein temporäres Verzeichnis.
 
 ---
 
@@ -181,7 +242,8 @@ $ opkg-upgrade --yes --json
   ],
   "failed": [],
   "skipped": [],
-  "meta": {"version": "2.0.2"}
+  "meta": {"version": "2.0.2"},
+  "removed": []
 }
 ```
 

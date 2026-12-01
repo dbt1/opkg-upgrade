@@ -1,7 +1,7 @@
 #!/bin/sh
-# Test suite for opkg-upgrade.sh.
+# Test suite for opkg-upgrade.sh and the system-update wrapper.
 #
-# Every test runs the upgrader once per available shell (sh, dash,
+# Every test runs the scripts once per available shell (sh, dash,
 # busybox ash) with the fakes from tests/fake-bin first on PATH, so no
 # test calls the real opkg, needs root or touches the network. All state
 # goes to a temporary directory that is removed at the end
@@ -12,6 +12,7 @@
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
 ROOT=$(dirname "$TESTS_DIR")
 UPGRADER="$ROOT/opkg-upgrade.sh"
+WRAPPER="$ROOT/system-update"
 FAKE_BIN="$TESTS_DIR/fake-bin"
 
 BASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/opkg-upgrade-tests.XXXXXX") || exit 1
@@ -43,6 +44,13 @@ test_missing_option_value_exits_1
 test_feed_update_failure_exits_1
 test_kernel_names_are_skipped
 test_json_summary_has_removed
+test_wrapper_passes_priority
+test_wrapper_passes_arguments
+test_wrapper_status_ok
+test_wrapper_status_partial
+test_wrapper_status_error
+test_wrapper_makes_no_opkg_call_itself
+test_wrapper_without_upgrader
 "
 
 ###############################################################################
@@ -81,6 +89,28 @@ command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout ${TEST_TIMEOUT:-60}"
 run_upgrader() {
   PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" "$@" </dev/null >"$T/out" 2>"$T/err"
   RC=$?
+}
+
+# run_wrapper [ARG...] : system-update next to the real upgrader
+run_wrapper() {
+  PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$WRAPPER" "$@" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+}
+
+# stub_wrapper_dir RC : a copy of system-update next to an upgrader stub that
+# records its arguments, one per line, in $T/stub-args and exits with RC.
+# Prints the directory.
+stub_wrapper_dir() {
+  mkdir -p "$T/stub" || return 1
+  cp "$WRAPPER" "$T/stub/system-update" || return 1
+  cat >"$T/stub/opkg-upgrade.sh" <<STUB
+#!/bin/sh
+printf '%s\\n' "\$@" >"$T/stub-args"
+echo "stub upgrader output"
+exit $1
+STUB
+  chmod +x "$T/stub/opkg-upgrade.sh"
+  printf '%s\n' "$T/stub"
 }
 
 # calls_for CMD : package arguments of every "opkg CMD" call, in order
@@ -349,6 +379,77 @@ test_json_summary_has_removed() {
     printf '%s' "$j" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null ||
       fail "json summary is not valid JSON: '$j'"
   fi
+}
+
+test_wrapper_passes_priority() {
+  upgradable a b systemd c busybox
+  run_wrapper
+  expect_rc 0
+  expect_eq "upgrade order" "systemd busybox a b c" "$(calls_for upgrade)"
+}
+
+test_wrapper_passes_arguments() {
+  d=$(stub_wrapper_dir 0)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" --dry-run --json </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 0
+  expect_eq "arguments of the upgrader" "-y --priority systemd busybox coreutils --dry-run --json" \
+    "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
+  expect_contains "stdout" "stub upgrader output" "$(cat "$T/out")"
+}
+
+test_wrapper_status_ok() {
+  upgradable a
+  run_wrapper
+  expect_rc 0
+  last=$(tail -n 1 "$T/out")
+  expect_contains "status line" "OK" "$last"
+  expect_contains "status line" "System update" "$last"
+}
+
+test_wrapper_status_partial() {
+  upgradable a b
+  fail_upgrade b
+  run_wrapper
+  expect_rc 2
+  last=$(tail -n 1 "$T/out")
+  expect_contains "status line" "Warn" "$last"
+  expect_contains "status line" "System update finished, but some packages failed (see $LOG_FILE)" "$last"
+  # The line names the default log file when LOG_FILE is not set.
+  d=$(stub_wrapper_dir 2)
+  env -u LOG_FILE PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  expect_contains "default log file" "(see /tmp/opkg-upgrade.log)" "$(tail -n 1 "$T/out")"
+}
+
+test_wrapper_status_error() {
+  upgradable a
+  echo $$ >"$LOCK_FILE"
+  run_wrapper
+  expect_rc 1
+  last=$(tail -n 1 "$T/out")
+  expect_contains "status line" "Error" "$last"
+  expect_contains "status line" "System update ...failed" "$last"
+  [ -s "$T/opkg/calls" ] && fail "opkg was called: $(tr '\n' ';' <"$T/opkg/calls")"
+}
+
+test_wrapper_makes_no_opkg_call_itself() {
+  d=$(stub_wrapper_dir 0)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 0
+  [ -s "$T/opkg/calls" ] && fail "the wrapper called opkg: $(tr '\n' ';' <"$T/opkg/calls")"
+  expect_eq "arguments of the upgrader" "-y --priority systemd busybox coreutils" \
+    "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
+}
+
+test_wrapper_without_upgrader() {
+  mkdir -p "$T/lone"
+  cp "$WRAPPER" "$T/lone/system-update"
+  PATH="$RUN_PATH" $SHELL_CMD "$T/lone/system-update" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 1
+  expect_contains "status line" "Error" "$(tail -n 1 "$T/out")"
+  [ -s "$T/opkg/calls" ] && fail "opkg was called: $(tr '\n' ';' <"$T/opkg/calls")"
 }
 
 ###############################################################################
