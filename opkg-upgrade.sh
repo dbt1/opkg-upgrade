@@ -57,6 +57,7 @@ REMOVAL_LIST_GIVEN=0     # --removal-list was given: the file must exist
 RM_LIST_UNREADABLE=0     # the unreadable removal list is already recorded
 CONFIRMED=0              # the user already agreed to change the system
 LOCK_HELD=0              # this instance owns LOCK_FILE
+TAKEOVER_HELD=0          # this instance owns LOCK_FILE.takeover
 CONFIGURE_STATE=""       # result of opkg configure: "", ok, failed, failed_again
 
 FALLBACK_NET=0            # enable soft network remediation for feeds
@@ -271,11 +272,32 @@ END {
 # Locking
 ###############################################################################
 
-# Creates LOCK_FILE holding this pid in one step that fails when the file
-# exists (noclobber opens it exclusively), so two instances cannot both
-# succeed.
-create_lock_file() {
-  ( set -C; printf '%s\n' "$$" >"$LOCK_FILE" ) 2>/dev/null
+# create_pid_file FILE : creates FILE holding this pid, complete or not
+# at all. The pid goes to a temporary file beside it first, which a hard
+# link puts in place; ln fails when FILE exists, so of two starters only
+# one succeeds, and FILE is never seen empty. The temporary file is
+# removed in every case.
+create_pid_file() {
+  [ -d "$1" ] && return 1
+  pid_tmp="$1.$$"
+  if ! printf '%s\n' "$$" >"$pid_tmp" 2>/dev/null; then
+    rm -f "$pid_tmp" 2>/dev/null
+    return 1
+  fi
+  ln "$pid_tmp" "$1" 2>/dev/null
+  pid_rc=$?
+  rm -f "$pid_tmp" 2>/dev/null
+  return $pid_rc
+}
+
+# is_live_pid TEXT : TEXT is a positive decimal number naming a running
+# process. "kill -0 0" or "kill -0 -1" would test this process group or
+# every process and always succeed, so nothing else reaches kill.
+is_live_pid() {
+  case "$1" in
+    ''|*[!0-9]*|0*) return 1 ;;
+  esac
+  kill -0 "$1" 2>/dev/null
 }
 
 acquire_lock() {
@@ -284,7 +306,7 @@ acquire_lock() {
     LOCK_HELD=1
     return 0
   fi
-  if create_lock_file; then
+  if create_pid_file "$LOCK_FILE"; then
     LOCK_HELD=1
     return 0
   fi
@@ -293,23 +315,46 @@ acquire_lock() {
     exit 1
   fi
   pid=$(cat "$LOCK_FILE" 2>/dev/null)
-  # Only a positive decimal number is a pid: "kill -0 0" or "kill -0 -1"
-  # would test this process group or every process and always succeed.
-  case "$pid" in
-    ''|*[!0-9]*|0*) ;;
-    *)
-      if kill -0 "$pid" 2>/dev/null; then
-        log_err "Another instance is running (pid $pid)."
-        exit 1
-      fi
-      ;;
-  esac
-  log_warn "Removing stale lock (content '$pid')."
-  rm -f "$LOCK_FILE" 2>/dev/null
-  if create_lock_file; then
-    LOCK_HELD=1
-    return 0
+  if is_live_pid "$pid"; then
+    log_err "Another instance is running (pid $pid)."
+    exit 1
   fi
+  take_over_lock "$pid"
+}
+
+# take_over_lock SEEN : replaces a stale lock (dead pid, or content that is
+# no pid) whose content was SEEN. Only the starter that creates
+# LOCK_FILE.takeover may do so, and it removes the lock only if it still
+# holds SEEN; two starters that saw the same stale lock can therefore
+# not both remove and create it. A takeover file whose owner is dead is
+# removed, but that start still ends: the next one may take over.
+take_over_lock() {
+  seen=$1
+  takeover="$LOCK_FILE.takeover"
+  if ! create_pid_file "$takeover"; then
+    owner=$(cat "$takeover" 2>/dev/null)
+    if [ -e "$takeover" ] && ! is_live_pid "$owner"; then
+      log_warn "Removing a takeover file left by a dead process (content '$owner')."
+      [ "$(cat "$takeover" 2>/dev/null)" = "$owner" ] && rm -f "$takeover"
+    fi
+    log_err "Another instance is taking over the lock."
+    exit 1
+  fi
+  TAKEOVER_HELD=1
+  if [ -e "$LOCK_FILE" ]; then
+    if [ "$(cat "$LOCK_FILE" 2>/dev/null)" != "$seen" ]; then
+      log_err "Another instance took the lock first."
+      exit 1
+    fi
+    log_warn "Removing stale lock (content '$seen')."
+    rm -f "$LOCK_FILE" 2>/dev/null
+  fi
+  if create_pid_file "$LOCK_FILE"; then
+    LOCK_HELD=1
+  fi
+  rm -f "$takeover" 2>/dev/null
+  TAKEOVER_HELD=0
+  [ "$LOCK_HELD" -eq 1 ] && return 0
   log_err "Another instance took the lock first."
   exit 1
 }
@@ -1323,6 +1368,10 @@ confirm_or_exit() {
 cleanup() {
   if [ "$TRANSACTION_ACTIVE" -eq 1 ]; then
     log_warn "Script interrupted, transaction not committed"
+  fi
+  if [ "$TAKEOVER_HELD" -eq 1 ]; then
+    TAKEOVER_HELD=0
+    rm -f "$LOCK_FILE.takeover" 2>/dev/null || true
   fi
   release_lock
 }

@@ -58,6 +58,9 @@ test_second_instance_is_refused
 test_non_root_never_touches_the_lock
 test_invalid_lock_content_is_stale
 test_two_instances_make_one_run
+test_empty_lock_goes_through_the_takeover
+test_two_starters_against_a_stale_lock
+test_dead_takeover_file_is_cleared
 test_missing_option_value_exits_1
 test_feed_update_failure_exits_1
 test_list_upgradable_failure_exits_1
@@ -687,7 +690,83 @@ test_invalid_lock_content_is_stale() {
     expect_rc 0
     expect_eq "upgrade calls with lock '$content'" "a" "$(calls_for upgrade)"
     [ -e "$LOCK_FILE" ] && fail "lock '$content': lock file left behind"
+    expect_no_lock_leftovers "lock '$content'"
   done
+}
+
+# dead_pid : prints the pid of a process that has ended
+dead_pid() {
+  sh -c 'exit 0' &
+  p=$!
+  wait "$p"
+  echo "$p"
+}
+
+# expect_no_lock_leftovers WHAT : no temporary or takeover file beside the lock
+expect_no_lock_leftovers() {
+  left=$(ls -a "$(dirname "$LOCK_FILE")" | grep -F "$(basename "$LOCK_FILE")." | tr '\n' ' ')
+  [ -z "$left" ] || fail "$1: files left beside the lock: $left"
+}
+
+test_empty_lock_goes_through_the_takeover() {
+  upgradable a
+  # An empty lock file, as a starter that has not written its pid yet
+  # would leave it, while another live starter holds the takeover.
+  : >"$LOCK_FILE"
+  echo "$$" >"$LOCK_FILE.takeover"
+  run_upgrader -y
+  expect_rc 1
+  [ -e "$LOCK_FILE" ] || fail "the empty lock file was removed"
+  expect_eq "takeover file" "$$" "$(cat "$LOCK_FILE.takeover" 2>/dev/null)"
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+  # Without a takeover in progress the empty lock is taken over.
+  rm -f "$LOCK_FILE.takeover" "$T/opkg/calls"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  [ -e "$LOCK_FILE" ] && fail "lock file left behind"
+  expect_no_lock_leftovers "empty lock"
+}
+
+test_two_starters_against_a_stale_lock() {
+  upgradable a
+  echo 0.3 >"$T/opkg/delay-update"
+  rounds=${LOCK_RACE_ROUNDS:-30}
+  i=0
+  while [ "$i" -lt "$rounds" ]; do
+    i=$((i + 1))
+    dead_pid >"$LOCK_FILE"
+    rm -f "$T/opkg/calls"
+    PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" -y </dev/null >"$T/out1" 2>&1 &
+    p1=$!
+    PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" -y </dev/null >"$T/out2" 2>&1 &
+    p2=$!
+    wait "$p1"; r1=$?
+    wait "$p2"; r2=$?
+    st=$(printf '%s\n' "$r1" "$r2" | sort | tr '\n' ' ' | sed 's/ $//')
+    if [ "$st" != "0 1" ] || [ "$(calls_for upgrade)" != "a" ]; then
+      fail "round $i: exit statuses '$st', upgrade calls '$(calls_for upgrade)'"
+      break
+    fi
+    [ -e "$LOCK_FILE" ] && { fail "round $i: lock file left behind"; break; }
+    expect_no_lock_leftovers "round $i"
+  done
+}
+
+test_dead_takeover_file_is_cleared() {
+  upgradable a
+  dead_pid >"$LOCK_FILE"
+  dead_pid >"$LOCK_FILE.takeover"
+  run_upgrader -y
+  expect_rc 1
+  expect_eq "upgrade calls (first start)" "" "$(calls_for upgrade)"
+  [ -e "$LOCK_FILE.takeover" ] && fail "the dead takeover file is still there"
+  rm -f "$T/opkg/calls"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls (next start)" "a" "$(calls_for upgrade)"
+  [ -e "$LOCK_FILE" ] && fail "lock file left behind"
+  expect_no_lock_leftovers "dead takeover"
 }
 
 test_two_instances_make_one_run() {
