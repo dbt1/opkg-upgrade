@@ -9,7 +9,10 @@
 #                   "opkg install --force-downgrade" succeeds for them
 #   upgrade-removes lines "NAME OTHER": "opkg upgrade NAME" removes OTHER
 #                   as an orphaned dependency, prints opkg's lines for it
-#                   and drops OTHER from installed
+#                   and drops OTHER from installed (also when the upgrade
+#                   then fails, the lines are printed; OTHER stays)
+#   upgrade-prints  lines "NAME<TAB>TEXT": "opkg upgrade NAME" prints TEXT,
+#                   as a maintainer script would
 #   upgrade-adds-removal  lines "NAME OTHER": "opkg upgrade NAME" appends
 #                   OTHER to the file $REMOVAL_LIST, as an upgraded image
 #                   content package does
@@ -91,6 +94,19 @@ case "$cmd" in
       if [ "$cmd" = upgrade ] && [ -f "$d/upgrade-adds-removal" ]; then
         awk -v p="$p" '$1 == p { print $2 }' "$d/upgrade-adds-removal" >>"${REMOVAL_LIST:?}"
       fi
+      if [ "$cmd" = upgrade ] && [ -f "$d/upgrade-prints" ]; then
+        awk -F'\t' -v p="$p" '$1 == p { print substr($0, length($1) + 2) }' "$d/upgrade-prints"
+      fi
+      if [ "$cmd" = upgrade ] && [ -f "$d/upgrade-removes" ]; then
+        for other in $(awk -v p="$p" '$1 == p { print $2 }' "$d/upgrade-removes"); do
+          echo "$other was autoinstalled and is now orphaned, will remove"
+          echo "Removing $other (1.0) from root..."
+          if [ -f "$d/installed" ] && ! listed fail-upgrade "$p"; then
+            grep -Fvx -- "$other" "$d/installed" >"$d/installed.new"
+            mv "$d/installed.new" "$d/installed"
+          fi
+        done
+      fi
       if [ "$cmd" = upgrade ] && listed downgrade-upgrade "$p"; then
         echo "Not downgrading package $p on root from 2.0 to 1.0."
       elif listed "fail-$cmd" "$p"; then
@@ -107,15 +123,6 @@ case "$cmd" in
       elif [ "$cmd" = remove ] && [ -f "$d/installed" ]; then
         grep -Fvx -- "$p" "$d/installed" >"$d/installed.new"
         mv "$d/installed.new" "$d/installed"
-      elif [ "$cmd" = upgrade ] && [ -f "$d/upgrade-removes" ]; then
-        for other in $(awk -v p="$p" '$1 == p { print $2 }' "$d/upgrade-removes"); do
-          echo "$other was autoinstalled and is now orphaned, will remove"
-          echo "Removing $other (1.0) from root..."
-          if [ -f "$d/installed" ]; then
-            grep -Fvx -- "$other" "$d/installed" >"$d/installed.new"
-            mv "$d/installed.new" "$d/installed"
-          fi
-        done
       fi
     done
     exit $rc

@@ -72,6 +72,8 @@ test_no_recommends_on_forced_downgrade
 test_downgrade_retry_after_status_0
 test_refused_downgrade_is_skipped
 test_package_removed_by_opkg_is_not_upgraded
+test_script_output_is_not_a_removal
+test_failed_upgrade_records_no_removal
 test_package_to_be_removed_is_not_upgraded
 test_no_recommends_only_on_installing_calls
 test_wrapper_passes_no_recommends
@@ -904,6 +906,36 @@ test_package_removed_by_opkg_is_not_upgraded() {
   expect_contains "json" '{"name":"old-dep","to":"1.1","reason":"removed_by_opkg"}' "$j"
   grep -Fqx '{"event":"skip","package":"old-dep","new":"1.1","reason":"removed_by_opkg"}' "$T/out" ||
     fail "no jsonl skip event for old-dep"
+}
+
+test_script_output_is_not_a_removal() {
+  upgradable a cron foo bar
+  installed a cron foo bar
+  {
+    printf 'a\t  Removing cron (old job)\n'
+    printf 'a\tRemoving foo (old config)\n'
+    printf 'a\t  Removing bar (1.0) from root...\n'
+    printf 'a\tRemoving bar (old config) from root...\n'
+  } >"$T/opkg/upgrade-prints"
+  run_upgrader -y --json
+  expect_rc 0
+  expect_eq "upgrade calls" "a cron foo bar" "$(calls_for upgrade)"
+  case "$(json_line)" in
+    *removed_by_opkg*) fail "a script line counted as a removal: $(json_line)" ;;
+  esac
+}
+
+test_failed_upgrade_records_no_removal() {
+  upgradable a dep
+  installed a dep
+  fail_upgrade a
+  printf 'a dep\n' >"$T/opkg/upgrade-removes"
+  run_upgrader -y --json
+  expect_rc 2
+  expect_eq "upgrade calls" "a dep" "$(calls_for upgrade)"
+  case "$(json_line)" in
+    *removed_by_opkg*) fail "a failed upgrade recorded a removal: $(json_line)" ;;
+  esac
 }
 
 test_package_to_be_removed_is_not_upgraded() {

@@ -174,7 +174,9 @@ Ein Paket, dessen Feed-Version älter ist als die installierte, wird
 installiert der Upgrader es stattdessen mit
 `opkg install --force-downgrade`. Ein Paket, das opkg beim Aktualisieren
 eines anderen entfernt hat (eine verwaiste Abhängigkeit), wird danach
-nicht mehr aktualisiert (Grund `removed_by_opkg`).
+nicht mehr aktualisiert (Grund `removed_by_opkg`). Es zählt nur die
+eigene opkg-Zeile `Removing <name> (<version>) from <dest>...` eines
+erfolgreichen Upgrades; Text von Maintainer-Skripten zählt nicht.
 
 Ein Image, das ohne empfohlene Pakete gebaut wurde, behält seinen
 Paketbestand bei Upgrades nur, wenn opkg es gesagt bekommt: opkg

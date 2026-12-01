@@ -152,7 +152,9 @@ A package whose feed version is lower than the installed one is skipped
 (reason `downgrade_prevented`); with `--allow-downgrades` the upgrader
 installs it with `opkg install --force-downgrade` instead. A package that
 opkg removed while it upgraded another one (an orphaned dependency) is
-not upgraded afterwards (reason `removed_by_opkg`).
+not upgraded afterwards (reason `removed_by_opkg`). Only opkg's own line
+`Removing <name> (<version>) from <dest>...` of an upgrade that succeeded
+counts; text that maintainer scripts print does not.
 
 An image built without recommended packages keeps its package set under
 upgrades only if opkg is told so: opkg installs the missing recommendations

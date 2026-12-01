@@ -834,10 +834,13 @@ order_upgrades() {
 }
 
 # Remembers the packages opkg removed while it upgraded another one (an
-# orphaned dependency, a replaced package), taken from its
-# "Removing <name> (<version>) from root..." lines.
+# orphaned dependency, a replaced package). Only opkg's own line counts,
+# exactly as it prints it at column 0:
+# "Removing <name> (<version>) from <dest>...". Maintainer scripts print
+# their own text into the same output. Call it only for an upgrade that
+# ended with status 0: opkg prints the line before the removal is done.
 note_opkg_removals() {
-  gone=$(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*Removing \([^ ]*\) (.*/\1/p')
+  gone=$(printf '%s\n' "$1" | sed -n 's/^Removing \([^ ]*\) ([^ )]*) from [^ ]*\.\.\.$/\1/p')
   [ -z "$gone" ] && return 0
   while IFS= read -r gone_name; do
     valid_pkg_name "$gone_name" || continue
@@ -880,7 +883,7 @@ do_upgrade_one() {
   out=$(opkg $rec_opt upgrade "$pkg" 2>&1)
   rc=$?
   printf '%s\n' "$out" >>"$LOG_FILE"
-  note_opkg_removals "$out"
+  [ $rc -eq 0 ] && note_opkg_removals "$out"
 
   # opkg 0.5.0 refuses a downgrade with status 0, so the output decides.
   refused=0
@@ -893,7 +896,7 @@ do_upgrade_one() {
     out2=$(opkg $rec_opt install --force-downgrade "$pkg" 2>&1)
     rc2=$?
     printf '%s\n' "$out2" >>"$LOG_FILE"
-    note_opkg_removals "$out2"
+    [ $rc2 -eq 0 ] && note_opkg_removals "$out2"
     if [ $rc2 -eq 0 ]; then
       # The refused first attempt stays in the log only.
       [ "$QUIET" -eq 0 ] && printf '%s\n' "$out2"
