@@ -50,6 +50,7 @@ CHECK_ONLY=0             # silent check, exit 0=updates 1=none
 PRIORITY_PKGS=""         # upgraded first, in this order
 CONFIRMED=0              # the user already agreed to change the system
 LOCK_HELD=0              # this instance owns LOCK_FILE
+CONFIGURE_STATE=""       # result of opkg configure: "", ok, failed, failed_again
 
 FALLBACK_NET=0            # enable soft network remediation for feeds
 FALLBACK_HOSTS=0          # allow writing to /etc/hosts when a resolvable IP is found
@@ -584,20 +585,45 @@ opkg_update() {
   fi
 }
 
-# Configures packages that an interrupted run left unpacked but not
-# configured. A failure is not fatal: the upgrades may still succeed and a
-# later run tries again.
-finish_interrupted() {
-  log_info "Configuring packages left over by an interrupted run (opkg configure)..."
+# Runs "opkg configure"; its output goes to the log only, because the GUI
+# reads any "Collected errors:" on stdout as a failed run. Sets rc.
+run_configure() {
   out=$(opkg configure 2>&1)
   rc=$?
-  if [ -n "$out" ]; then
-    printf '%s\n' "$out" >>"$LOG_FILE"
-    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+  [ -n "$out" ] && printf '%s\n' "$out" >>"$LOG_FILE"
+  return $rc
+}
+
+# Configures packages that an interrupted run left unpacked but not
+# configured. Called once the run may change the system, at most once per
+# run. A failure is not fatal here: the upgrades may bring what was
+# missing, and retry_configure tries again after them.
+finish_interrupted() {
+  [ -n "$CONFIGURE_STATE" ] && return 0
+  log_info "Configuring packages left over by an interrupted run (opkg configure)..."
+  if run_configure; then
+    CONFIGURE_STATE=ok
+  else
+    CONFIGURE_STATE=failed
+    log_warn "opkg configure failed (rc=$rc); trying again after the upgrades."
   fi
-  if [ $rc -ne 0 ]; then
-    log_warn "opkg configure failed (rc=$rc); continuing."
+}
+
+# Second "opkg configure" after the upgrades and removals when the first
+# one failed; a second failure counts as a failed package.
+retry_configure() {
+  [ "$CONFIGURE_STATE" = failed ] || return 0
+  log_info "Configuring left-over packages again (opkg configure)..."
+  if run_configure; then
+    CONFIGURE_STATE=ok
+    log_info "OK: opkg configure"
+    return 0
   fi
+  CONFIGURE_STATE=failed_again
+  log_err "opkg configure failed again (rc=$rc); packages remain unconfigured."
+  append_nl FAILED_LIST "opkg-configure|||configure_failed"
+  emit_jsonl event=configure package=opkg-configure status=fail reason=configure_failed
+  return 1
 }
 
 parse_list_upgradable() {
@@ -905,6 +931,7 @@ EOF
   fi
 
   confirm_or_exit "Remove these packages?"
+  finish_interrupted
 
   for rm_name in $rm_todo; do
     out=$(opkg remove "$rm_name" 2>&1)
@@ -1036,8 +1063,8 @@ Exit status of an upgrade run:
   0  everything requested was done, or nothing was to do
   1  the run could not start or was aborted (also when the list of
      upgradable packages could not be read)
-  2  the run finished, but at least one package failed to upgrade or
-     to be removed
+  2  the run finished, but at least one package failed to upgrade, to
+     be removed or to be configured
 
 Examples:
   $SCRIPT_NAME -u && echo 'upgrades available' || echo 'up-to-date'
@@ -1134,9 +1161,6 @@ main() {
   ensure_root
   check_binaries
   check_resources
-  if [ "$DRY_RUN" -eq 0 ] && [ "$LIST_ONLY" -eq 0 ] && [ "$CHECK_ONLY" -eq 0 ]; then
-    finish_interrupted
-  fi
   check_network
   check_feeds_network
 
@@ -1183,11 +1207,21 @@ EOF
     # list-only mode: print and exit
     [ "$LIST_ONLY" -eq 1 ] && exit 0
 
-    [ "$DRY_RUN" -eq 1 ] || confirm_or_exit
+    if [ "$DRY_RUN" -eq 0 ]; then
+      confirm_or_exit
+      finish_interrupted
+    fi
     perform_upgrades
   fi
 
   process_removals
+
+  # A real run with nothing to upgrade or remove still finishes what an
+  # interrupted run left behind, but only when it may change the system.
+  if [ "$DRY_RUN" -eq 0 ] && { [ "$ASSUME_YES" -eq 1 ] || [ "$CONFIRMED" -eq 1 ]; }; then
+    finish_interrupted
+  fi
+  retry_configure
 
   if [ "$cand" -eq 0 ] && [ -z "$REMOVED_LIST" ] && [ -z "$FAILED_LIST" ]; then
     if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi

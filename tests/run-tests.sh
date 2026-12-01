@@ -29,8 +29,11 @@ test_partial_failure_exits_2
 test_priority_failure_does_not_stop
 test_all_ok_exits_0
 test_nothing_to_do_exits_0
-test_configure_runs_first
+test_configure_runs_after_the_list
 test_configure_failure_is_not_fatal
+test_configure_failing_twice_exits_2
+test_configure_needs_confirmation
+test_configure_when_nothing_to_do
 test_no_changes_in_readonly_modes
 test_removal_list
 test_removal_failure_exits_2
@@ -137,6 +140,13 @@ calls_for() {
                  END { printf "\n" }' "$T/opkg/calls"
 }
 
+# count_calls CMD : number of "opkg CMD" calls
+count_calls() {
+  [ -f "$T/opkg/calls" ] || { echo 0; return 0; }
+  awk -v c="$1" '{ s = 1; while (s < NF && $s ~ /^-/) s++ }
+                 $s == c { n++ } END { print n + 0 }' "$T/opkg/calls"
+}
+
 # first_call_line CMD : line number of the first "opkg CMD" call, 0 if none
 first_call_line() {
   [ -f "$T/opkg/calls" ] || { echo 0; return 0; }
@@ -231,23 +241,90 @@ test_nothing_to_do_exits_0() {
   expect_eq "remove calls" "" "$(calls_for remove)"
 }
 
-test_configure_runs_first() {
+test_configure_runs_after_the_list() {
   upgradable a
   run_upgrader -y
   expect_rc 0
-  expect_eq "first opkg call" "configure" "$(sed -n 1p "$T/opkg/calls" 2>/dev/null)"
-  c=$(first_call_line configure)
+  expect_eq "configure calls" "1" "$(count_calls configure)"
   u=$(first_call_line update)
-  [ "$c" -gt 0 ] && [ "$u" -gt "$c" ] || fail "configure (line $c) must come before update (line $u)"
+  l=$(first_call_line list-upgradable)
+  c=$(first_call_line configure)
+  g=$(first_call_line upgrade)
+  [ "$u" -gt 0 ] && [ "$l" -gt "$u" ] && [ "$c" -gt "$l" ] && [ "$g" -gt "$c" ] ||
+    fail "order update ($u), list-upgradable ($l), configure ($c), upgrade ($g)"
 }
 
 test_configure_failure_is_not_fatal() {
   upgradable a
-  : >"$T/opkg/fail-configure"
+  : >"$T/opkg/fail-configure-once"
   run_upgrader -y
   expect_rc 0
   expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  expect_eq "configure calls" "2" "$(count_calls configure)"
+  [ "$(first_call_line upgrade)" -lt "$(awk '$1 == "configure" { n = NR } END { print n + 0 }' "$T/opkg/calls")" ] ||
+    fail "the second configure must come after the upgrade: $(calls_lines)"
   expect_log_warning "configure" "opkg configure"
+  grep -q 'Collected errors:' "$T/out" && fail "configure output on stdout: $(cat "$T/out")"
+  grep -Fq 'postinst failed' "$LOG_FILE" || fail "configure output not in the log"
+}
+
+test_configure_failing_twice_exits_2() {
+  upgradable a
+  : >"$T/opkg/fail-configure"
+  run_upgrader -y --json --jsonl
+  expect_rc 2
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  expect_eq "configure calls" "2" "$(count_calls configure)"
+  j=$(json_line)
+  expect_contains "json" '"failed":[{"name":"opkg-configure","from":"","to":"","reason":"configure_failed"}]' "$j"
+  grep -Fq '"package":"opkg-configure","status":"fail","reason":"configure_failed"}' "$T/out" ||
+    fail "no jsonl fail event for opkg configure"
+  # Also when there is nothing to upgrade.
+  rm -f "$T/opkg/calls" "$T/opkg/upgradable"
+  run_upgrader -y
+  expect_rc 2
+}
+
+# run_upgrader_tty ANSWER [ARG...] : runs the upgrader on a terminal that
+# answers ANSWER; returns 1 without running it when script(1) is missing
+run_upgrader_tty() {
+  command -v script >/dev/null 2>&1 || return 1
+  answer=$1; shift
+  printf '%s\n' "$answer" |
+    PATH="$RUN_PATH" $TIMEOUT script -qec "$SHELL_CMD $UPGRADER $*" /dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+}
+
+test_configure_needs_confirmation() {
+  upgradable a
+  run_upgrader
+  expect_rc 1
+  expect_eq "configure calls (no -y, upgrades)" "0" "$(count_calls configure)"
+  rm -f "$T/opkg/calls" "$T/opkg/upgradable"
+  installed old-a
+  removal_list old-a
+  run_upgrader
+  expect_rc 1
+  expect_eq "configure calls (no -y, removals)" "0" "$(count_calls configure)"
+  expect_eq "remove calls (no -y)" "" "$(calls_for remove)"
+  upgradable a
+  rm -f "$T/opkg/calls"
+  if run_upgrader_tty n; then
+    expect_rc 1
+    expect_eq "upgrade calls (declined)" "" "$(calls_for upgrade)"
+    expect_eq "configure calls (declined)" "0" "$(count_calls configure)"
+    [ -s "$T/opkg/calls" ] || fail "the declined run did not reach opkg"
+  fi
+}
+
+test_configure_when_nothing_to_do() {
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "configure calls" "1" "$(count_calls configure)"
+  rm -f "$T/opkg/calls"
+  run_upgrader -y --dry-run
+  expect_rc 0
+  expect_no_changing_calls "--dry-run"
 }
 
 test_no_changes_in_readonly_modes() {
@@ -383,8 +460,7 @@ test_list_upgradable_failure_exits_1() {
   : >"$T/opkg/fail-list-upgradable"
   run_upgrader -y
   expect_rc 1
-  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
-  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_no_changing_calls "-y"
   grep -F '[ERROR]' "$LOG_FILE" 2>/dev/null | grep -Fq 'opkg list-upgradable failed (rc=255).' ||
     fail "no error about opkg list-upgradable in the log"
   grep -Fq 'Could not lock /run/opkg.lock' "$LOG_FILE" || fail "the output of opkg is not in the log"

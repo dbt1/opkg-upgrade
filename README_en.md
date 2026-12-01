@@ -165,17 +165,21 @@ An upgrade run ends with one of three values:
 |--------|---------|
 | `0` | Everything requested was done, or there was nothing to do |
 | `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, list of upgradable packages could not be read, answer was no) |
-| `2` | The run finished, but at least one package failed to upgrade or to be removed |
+| `2` | The run finished, but at least one package failed to upgrade, to be removed or to be configured |
 
 `--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
 if not. `1` also means that the check itself failed (the list of
 upgradable packages could not be read); the error is then printed on
 standard error. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
 
-A real upgrade run starts with `opkg configure`, which finishes packages
-left unconfigured by an interrupted run (not with `--dry-run`,
-`--list-upgrades` or `--upgrade-check`). A failure there is logged as a
-warning and does not stop the run.
+Once a real run is confirmed (with `--yes` as soon as the list of upgrades
+is known), it calls `opkg configure`, which finishes packages left
+unconfigured by an interrupted run. A run that is declined or not
+confirmed does not call it, nor do `--dry-run`, `--list-upgrades` and
+`--upgrade-check`. Its output goes to the log only. If it fails, the run
+calls it once more after the upgrades and removals; a second failure
+counts as a failed package (`opkg-configure`, reason `configure_failed`)
+and ends the run with status `2`.
 
 The wrapper `system-update` is meant for the plain call. It runs
 `opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`

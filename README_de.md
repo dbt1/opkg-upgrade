@@ -187,7 +187,7 @@ Ein Upgrade-Lauf endet mit einem von drei Werten:
 |--------|-----------|
 | `0` | Alles Angeforderte wurde erledigt, oder es gab nichts zu tun |
 | `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Liste der aktualisierbaren Pakete nicht lesbar, Antwort war Nein) |
-| `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert oder entfernt werden |
+| `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert, entfernt oder konfiguriert werden |
 
 `--upgrade-check` behält seine eigene Bedeutung: `0`, wenn Updates
 verfügbar sind, `1`, wenn nicht. `1` bedeutet auch, dass die Prüfung
@@ -196,10 +196,15 @@ lesbar); der Fehler steht dann auf der Standardfehlerausgabe.
 `--dry-run`, `--list-upgrades` und
 `--upgrade-check` ändern nichts.
 
-Ein echter Upgrade-Lauf beginnt mit `opkg configure`; das schließt Pakete
-ab, die ein unterbrochener Lauf unkonfiguriert hinterlassen hat (nicht bei
-`--dry-run`, `--list-upgrades` und `--upgrade-check`). Ein Fehler dabei
-wird als Warnung protokolliert und stoppt den Lauf nicht.
+Sobald ein echter Lauf bestätigt ist (mit `--yes`, sobald die Liste der
+Updates feststeht), ruft er `opkg configure` auf; das schließt Pakete ab,
+die ein unterbrochener Lauf unkonfiguriert hinterlassen hat. Ein
+abgelehnter oder nicht bestätigter Lauf ruft es nicht auf, ebenso wenig
+`--dry-run`, `--list-upgrades` und `--upgrade-check`. Seine Ausgabe geht
+nur ins Log. Schlägt es fehl, ruft der Lauf es nach den Upgrades und
+Entfernungen noch einmal auf; ein zweiter Fehlschlag zählt als
+fehlgeschlagenes Paket (`opkg-configure`, Grund `configure_failed`) und
+beendet den Lauf mit Status `2`.
 
 Der Wrapper `system-update` ist für den einfachen Aufruf gedacht. Er ruft
 `opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`

@@ -9,6 +9,8 @@
 #   fail-remove     names for which "opkg remove" fails, one per line
 #   fail-update     if present, "opkg update" fails
 #   fail-configure  if present, "opkg configure" fails
+#   fail-configure-once  if present, the next "opkg configure" fails and
+#                   removes this file
 #   fail-list-installed  if present, "opkg list-installed" fails
 #   fail-list-upgradable if present, "opkg list-upgradable" fails
 # Every invocation is appended to $FAKE_OPKG_DIR/calls as one line.
@@ -40,6 +42,12 @@ case "$cmd" in
     fi
     ;;
   configure)
+    if [ -f "$d/fail-configure-once" ]; then
+      rm -f "$d/fail-configure-once"
+      echo "Collected errors:"
+      echo " * pkg_run_script: postinst failed."
+      exit 1
+    fi
     if [ -f "$d/fail-configure" ]; then
       echo "Collected errors:"
       echo " * pkg_run_script: postinst failed."
