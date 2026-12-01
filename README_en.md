@@ -177,6 +177,13 @@ and prints one status line (`[OK]`, `[Warn]` for status `2`, `[Error]`
 otherwise), also when arguments are passed through to the upgrader. It
 exits with the upgrader's status.
 
+For a status other than `0` the wrapper also prints, after the upgrader's
+output and before the status line, the two lines `Collected errors:` and
+` * system-update: <text>` (`some packages failed, see <log file>`,
+`update aborted, see <log file>`, or `opkg-upgrade.sh not found`). The
+package manager of the GUI does not use the exit status; it treats a run
+as failed when a line of the output contains `Collected errors:`.
+
 ---
 
 ## Removal list

@@ -199,6 +199,14 @@ auf und gibt eine Statuszeile aus (`[OK]`, `[Warn]` bei Status `2`, sonst
 `[Error]`), auch wenn Argumente an den Upgrader durchgereicht werden. Er
 endet mit dem Status des Upgraders.
 
+Bei einem Status ungleich `0` gibt der Wrapper außerdem nach der Ausgabe
+des Upgraders und vor der Statuszeile die zwei Zeilen `Collected errors:`
+und ` * system-update: <Text>` aus (`some packages failed, see <Logdatei>`,
+`update aborted, see <Logdatei>` oder `opkg-upgrade.sh not found`). Die
+Paketverwaltung der GUI wertet den Exit-Status nicht aus; sie wertet einen
+Lauf als fehlgeschlagen, wenn eine Zeile der Ausgabe `Collected errors:`
+enthält.
+
 ---
 
 ## Entfernungsliste

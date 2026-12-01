@@ -56,6 +56,10 @@ test_wrapper_status_partial
 test_wrapper_status_error
 test_wrapper_makes_no_opkg_call_itself
 test_wrapper_without_upgrader
+test_wrapper_tells_gui_about_abort
+test_wrapper_tells_gui_about_partial_failure
+test_wrapper_ok_adds_no_error_lines
+test_wrapper_error_lines_come_before_status_line
 "
 
 ###############################################################################
@@ -165,6 +169,16 @@ expect_no_changing_calls() {
                                    END { exit !bad }' "$T/opkg/calls"; then
     fail "$1: changing opkg call found: $(tr '\n' ';' <"$T/opkg/calls")"
   fi
+}
+
+# expect_gui_error TEXT : the output has the line "Collected errors:" directly
+# followed by the line " * system-update: TEXT", both without any other byte
+expect_gui_error() {
+  awk -v want=" * system-update: $1" '
+    prev == "Collected errors:" && $0 == want { found = 1 }
+    { prev = $0 }
+    END { exit !found }' "$T/out" ||
+    fail "no 'Collected errors:' line followed by '* system-update: $1' in: $(tr '\r\033\n' '??|' <"$T/out")"
 }
 
 expect_log_warning() {
@@ -529,6 +543,54 @@ test_wrapper_without_upgrader() {
   expect_rc 1
   expect_contains "status line" "Error" "$(tail -n 1 "$T/out")"
   [ -s "$T/opkg/calls" ] && fail "opkg was called: $(tr '\n' ';' <"$T/opkg/calls")"
+  expect_gui_error "opkg-upgrade.sh not found"
+}
+
+test_wrapper_tells_gui_about_abort() {
+  upgradable a
+  echo $$ >"$LOCK_FILE"
+  run_wrapper
+  expect_rc 1
+  expect_gui_error "update aborted, see $LOG_FILE"
+  # Without LOG_FILE the default log file is named.
+  d=$(stub_wrapper_dir 1)
+  env -u LOG_FILE PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  expect_gui_error "update aborted, see /tmp/opkg-upgrade.log"
+}
+
+test_wrapper_tells_gui_about_partial_failure() {
+  upgradable a b
+  fail_upgrade b
+  run_wrapper
+  expect_rc 2
+  expect_gui_error "some packages failed, see $LOG_FILE"
+  d=$(stub_wrapper_dir 2)
+  env -u LOG_FILE PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  expect_gui_error "some packages failed, see /tmp/opkg-upgrade.log"
+}
+
+test_wrapper_ok_adds_no_error_lines() {
+  upgradable a b
+  run_wrapper
+  expect_rc 0
+  grep -q 'Collected errors:' "$T/out" && fail "error lines on a successful run: $(cat "$T/out")"
+  grep -q 'system-update:' "$T/out" && fail "wrapper text besides the status line on a successful run"
+}
+
+test_wrapper_error_lines_come_before_status_line() {
+  upgradable a b
+  fail_upgrade b
+  run_wrapper
+  expect_rc 2
+  expect_contains "status line last" "Warn" "$(tail -n 1 "$T/out")"
+  expect_eq "line before status" " * system-update: some packages failed, see $LOG_FILE" "$(tail -n 2 "$T/out" | head -n 1)"
+  expect_eq "two lines before status" "Collected errors:" "$(tail -n 3 "$T/out" | head -n 1)"
+  # The upgrader's own output stays in front of both lines.
+  d=$(stub_wrapper_dir 1)
+  PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
+  expect_eq "output order" "stub upgrader output|Collected errors:| * system-update: update aborted, see $LOG_FILE|" \
+    "$(sed -n '1,3p' "$T/out" | tr '\n' '|')"
+  expect_contains "status line last" "Error" "$(tail -n 1 "$T/out")"
 }
 
 ###############################################################################
