@@ -42,6 +42,10 @@ test_removal_needs_confirmation
 test_second_instance_is_refused
 test_missing_option_value_exits_1
 test_feed_update_failure_exits_1
+test_list_upgradable_failure_exits_1
+test_upgrade_check_reports_failed_list
+test_error_detail_lines_are_not_packages
+test_malformed_names_are_skipped
 test_kernel_names_are_skipped
 test_json_summary_has_removed
 test_no_recommends_flag
@@ -58,6 +62,7 @@ test_wrapper_makes_no_opkg_call_itself
 test_wrapper_without_upgrader
 test_wrapper_tells_gui_about_abort
 test_wrapper_tells_gui_about_partial_failure
+test_wrapper_tells_gui_about_failed_list
 test_wrapper_ok_adds_no_error_lines
 test_wrapper_error_lines_come_before_status_line
 "
@@ -371,6 +376,75 @@ test_feed_update_failure_exits_1() {
   expect_eq "upgrade calls" "" "$(calls_for upgrade)"
 }
 
+test_list_upgradable_failure_exits_1() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  : >"$T/opkg/fail-list-upgradable"
+  run_upgrader -y
+  expect_rc 1
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  grep -F '[ERROR]' "$LOG_FILE" 2>/dev/null | grep -Fq 'opkg list-upgradable failed (rc=255).' ||
+    fail "no error about opkg list-upgradable in the log"
+  grep -Fq 'Could not lock /run/opkg.lock' "$LOG_FILE" || fail "the output of opkg is not in the log"
+  for mode in --dry-run --list-upgrades; do
+    rm -f "$T/opkg/calls"
+    run_upgrader "$mode"
+    expect_rc 1
+    expect_no_changing_calls "$mode"
+  done
+}
+
+test_upgrade_check_reports_failed_list() {
+  # Nothing to upgrade: 1 without an error message.
+  run_upgrader --upgrade-check
+  expect_rc 1
+  expect_eq "stderr without upgrades" "" "$(cat "$T/err")"
+  # The list cannot be read: 1 and the error on stderr.
+  upgradable a
+  : >"$T/opkg/fail-list-upgradable"
+  run_upgrader --upgrade-check
+  expect_rc 1
+  expect_contains "stderr" "opkg list-upgradable failed (rc=255)." "$(cat "$T/err")"
+  expect_no_changing_calls "--upgrade-check"
+}
+
+test_error_detail_lines_are_not_packages() {
+  {
+    echo "Collected errors:"
+    echo " * pkg_hash_check_unresolved: cannot find dependency libx - 1.0 for b"
+    echo " * opkg_solver_install: Cannot install package c - 2.0."
+  } >"$T/opkg/upgradable"
+  upgradable a
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+}
+
+test_malformed_names_are_skipped() {
+  {
+    echo "-force-depends - 1.0 - 1.1"
+    echo "a b - 1.0 - 1.1"
+    echo "x|y - 1.0 - 1.1"
+    echo "p/q - 1.0 - 1.1"
+    echo "r;s - 1.0 - 1.1"
+    echo "Not selecting ba;d 1.2 as installing it would break existing dependencies."
+    echo "Not downgrading package -evil on root from 2.0 to 1.0."
+    echo "Not downgrading package e/vil on root from 2.0 to 1.0."
+  } >"$T/opkg/upgradable"
+  upgradable good
+  run_upgrader -y --allow-downgrades --json
+  expect_rc 0
+  expect_eq "upgrade calls" "good" "$(calls_for upgrade)"
+  expect_eq "install calls" "" "$(calls_for install)"
+  for bad in "-force-depends" "a b" "x|y" "p/q" "r;s" "ba;d" "-evil" "e/vil"; do
+    expect_log_warning "line with '$bad'" "$bad"
+  done
+  j=$(json_line)
+  expect_contains "json" '"skipped":[],' "$j"
+}
+
 test_kernel_names_are_skipped() {
   upgradable kernel-image-4.10.12 kernel-module-x-4.10.12 kmod-y kernel a
   run_upgrader -y
@@ -567,6 +641,16 @@ test_wrapper_tells_gui_about_partial_failure() {
   d=$(stub_wrapper_dir 2)
   env -u LOG_FILE PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
   expect_gui_error "some packages failed, see /tmp/opkg-upgrade.log"
+}
+
+test_wrapper_tells_gui_about_failed_list() {
+  upgradable a
+  : >"$T/opkg/fail-list-upgradable"
+  run_wrapper
+  expect_rc 1
+  expect_gui_error "update aborted, see $LOG_FILE"
+  expect_contains "status line" "Error" "$(tail -n 1 "$T/out")"
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
 }
 
 test_wrapper_ok_adds_no_error_lines() {

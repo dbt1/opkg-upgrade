@@ -144,6 +144,10 @@ opkg-upgrade --jsonl
 Kernel and kmod packages (`kernel`, `kernel-*`, `kmod-*`) are skipped
 unless `--allow-kmods` is given.
 
+A package named by `opkg list-upgradable` is acted on only when its name
+is well-formed (letters, digits, `+`, `-`, `.`, `_`, starting with a
+letter or digit); any other line is skipped with a warning in the log.
+
 An image built without recommended packages keeps its package set under
 upgrades only if opkg is told so: opkg installs the missing recommendations
 of every package it upgrades. With `--no-recommends`, each call that
@@ -160,11 +164,13 @@ An upgrade run ends with one of three values:
 | Status | Meaning |
 |--------|---------|
 | `0` | Everything requested was done, or there was nothing to do |
-| `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, answer was no) |
+| `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, list of upgradable packages could not be read, answer was no) |
 | `2` | The run finished, but at least one package failed to upgrade or to be removed |
 
 `--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
-if not. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
+if not. `1` also means that the check itself failed (the list of
+upgradable packages could not be read); the error is then printed on
+standard error. `--dry-run`, `--list-upgrades` and `--upgrade-check` change nothing.
 
 A real upgrade run starts with `opkg configure`, which finishes packages
 left unconfigured by an interrupted run (not with `--dry-run`,

@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.18
+VERSION_PATCH=1.19
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -181,6 +181,15 @@ trim_space() {
 
 have_cmd() {
   command -v "$1" >/dev/null 2>&1
+}
+
+# A name that may be passed to opkg: letters, digits, '+', '-', '.', '_',
+# starting with a letter or digit (so it can never be read as an option).
+valid_pkg_name() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9+._-]*) return 1 ;;
+  esac
+  return 0
 }
 
 # Pretty-print upgrade list as ASCII table (ported from tavinus)
@@ -596,12 +605,27 @@ parse_list_upgradable() {
   SKIPPED_LIST=""
 
   out=$(opkg list-upgradable 2>&1)
+  rc=$?
   printf '%s\n' "$out" >>"$LOG_FILE"
+  # Without the list nothing can be decided; an empty list would end the
+  # run as "up to date" (or --upgrade-check as "no upgrades").
+  if [ $rc -ne 0 ]; then
+    log_err "opkg list-upgradable failed (rc=$rc)."
+    if [ "$CHECK_ONLY" -eq 1 ] || [ "$QUIET" -eq 0 ]; then
+      printf '%s: opkg list-upgradable failed (rc=%s).\n' "$SCRIPT_NAME" "$rc" >&2
+    fi
+    exit 1
+  fi
   [ "$DEBUG" -eq 1 ] && [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
 
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
+      " * "*)
+        # Error details of opkg; never a package line.
+        log_warn "$line"
+        continue
+        ;;
       "Not selecting "*)
         # Not selecting <name> <ver> as installing it would break existing dependencies.
         tmp=${line#Not selecting }
@@ -609,6 +633,10 @@ parse_list_upgradable() {
         pname=${tmp% *}
         pver=${tmp##* }
         pname=$(trim_space "$pname"); pver=$(trim_space "$pver")
+        if ! valid_pkg_name "$pname"; then
+          log_warn "Skipping malformed line of opkg list-upgradable: $line"
+          continue
+        fi
         append_nl SKIPPED_LIST "${pname}|${pver}|dependency_conflict"
         log_warn "Skipping $pname ($pver): would break dependencies."
         emit_jsonl event=skip package="$pname" new="$pver" reason=dependency_conflict
@@ -619,6 +647,10 @@ parse_list_upgradable() {
         tmp=${line#Not downgrading package }
         pname=${tmp%% on root*}
         pname=$(trim_space "$pname")
+        if ! valid_pkg_name "$pname"; then
+          log_warn "Skipping malformed line of opkg list-upgradable: $line"
+          continue
+        fi
         from_ver="installed"
         to_ver="repository"
         if printf '%s' "$line" | grep -q " from .* to "; then
@@ -651,6 +683,10 @@ parse_list_upgradable() {
             new=$(printf '%s' "$new" | awk '{print $1}')
             pkg=$(trim_space "$pkg"); old=$(trim_space "$old"); new=$(trim_space "$new")
             [ -z "$pkg" ] && { log_dbg "Ignoring unparsable line: $line"; continue; }
+            if ! valid_pkg_name "$pkg"; then
+              log_warn "Skipping malformed line of opkg list-upgradable: $line"
+              continue
+            fi
             case "$pkg" in
               kernel|kernel-*|kmod-*)
                 if [ "$SKIP_KMOD" -eq 1 ]; then
@@ -825,12 +861,10 @@ process_removals() {
   rm_entries=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$REMOVAL_LIST")
   while IFS= read -r rm_name; do
     [ -z "$rm_name" ] && continue
-    case "$rm_name" in
-      [!A-Za-z0-9]*|*[!A-Za-z0-9+._-]*)
-        log_warn "Skipping malformed entry in $REMOVAL_LIST: $rm_name"
-        continue
-        ;;
-    esac
+    if ! valid_pkg_name "$rm_name"; then
+      log_warn "Skipping malformed entry in $REMOVAL_LIST: $rm_name"
+      continue
+    fi
     case " $rm_wanted " in
       *" $rm_name "*) continue ;;
     esac
@@ -973,7 +1007,8 @@ Usage: $SCRIPT_NAME [options]
   -V, --version           Show version and exit
   -y, --yes               Non-interactive (assume yes)
   -n, --dry-run           Do not change anything; show what would be done
-  -u, --upgrade-check     Check if upgrades are available (exit 0=yes, 1=no)
+  -u, --upgrade-check     Check if upgrades are available (exit 0=yes,
+                          1=no or the check failed)
   -l, --list-upgrades     List upgradable packages and exit
   -q, --quiet             Suppress console output (still logs to file)
   -d, --debug             Verbose debug logging
@@ -999,7 +1034,8 @@ Usage: $SCRIPT_NAME [options]
 
 Exit status of an upgrade run:
   0  everything requested was done, or nothing was to do
-  1  the run could not start or was aborted
+  1  the run could not start or was aborted (also when the list of
+     upgradable packages could not be read)
   2  the run finished, but at least one package failed to upgrade or
      to be removed
 

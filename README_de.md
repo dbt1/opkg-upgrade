@@ -164,6 +164,11 @@ opkg-upgrade --jsonl
 Kernel- und kmod-Pakete (`kernel`, `kernel-*`, `kmod-*`) werden
 übersprungen, solange `--allow-kmods` nicht angegeben ist.
 
+Ein Paket, das `opkg list-upgradable` nennt, wird nur verarbeitet, wenn
+sein Name wohlgeformt ist (Buchstaben, Ziffern, `+`, `-`, `.`, `_`, am
+Anfang ein Buchstabe oder eine Ziffer); jede andere Zeile wird mit einer
+Warnung im Log übersprungen.
+
 Ein Image, das ohne empfohlene Pakete gebaut wurde, behält seinen
 Paketbestand bei Upgrades nur, wenn opkg es gesagt bekommt: opkg
 installiert zu jedem Paket, das es aktualisiert, die fehlenden
@@ -181,11 +186,14 @@ Ein Upgrade-Lauf endet mit einem von drei Werten:
 | Status | Bedeutung |
 |--------|-----------|
 | `0` | Alles Angeforderte wurde erledigt, oder es gab nichts zu tun |
-| `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Antwort war Nein) |
+| `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Liste der aktualisierbaren Pakete nicht lesbar, Antwort war Nein) |
 | `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert oder entfernt werden |
 
 `--upgrade-check` behält seine eigene Bedeutung: `0`, wenn Updates
-verfügbar sind, `1`, wenn nicht. `--dry-run`, `--list-upgrades` und
+verfügbar sind, `1`, wenn nicht. `1` bedeutet auch, dass die Prüfung
+selbst fehlgeschlagen ist (die Liste der aktualisierbaren Pakete war nicht
+lesbar); der Fehler steht dann auf der Standardfehlerausgabe.
+`--dry-run`, `--list-upgrades` und
 `--upgrade-check` ändern nichts.
 
 Ein echter Upgrade-Lauf beginnt mit `opkg configure`; das schließt Pakete

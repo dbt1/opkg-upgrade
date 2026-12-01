@@ -10,6 +10,7 @@
 #   fail-update     if present, "opkg update" fails
 #   fail-configure  if present, "opkg configure" fails
 #   fail-list-installed  if present, "opkg list-installed" fails
+#   fail-list-upgradable if present, "opkg list-upgradable" fails
 # Every invocation is appended to $FAKE_OPKG_DIR/calls as one line.
 # Global options in front of the sub-command (opkg --no-install-recommends
 # upgrade a) are skipped when the sub-command is looked up.
@@ -46,6 +47,11 @@ case "$cmd" in
     fi
     ;;
   list-upgradable)
+    if [ -f "$d/fail-list-upgradable" ]; then
+      echo "Collected errors:"
+      echo " * opkg_conf_load: Could not lock /run/opkg.lock: Resource temporarily unavailable."
+      exit 255
+    fi
     [ -f "$d/upgradable" ] && cat "$d/upgradable"
     ;;
   list-installed)
