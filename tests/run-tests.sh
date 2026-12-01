@@ -1,0 +1,412 @@
+#!/bin/sh
+# Test suite for opkg-upgrade.sh.
+#
+# Every test runs the upgrader once per available shell (sh, dash,
+# busybox ash) with the fakes from tests/fake-bin first on PATH, so no
+# test calls the real opkg, needs root or touches the network. All state
+# goes to a temporary directory that is removed at the end
+# (KEEP_TMP=1 keeps it for inspection).
+#
+# Usage: sh tests/run-tests.sh [test_name ...]
+
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
+ROOT=$(dirname "$TESTS_DIR")
+UPGRADER="$ROOT/opkg-upgrade.sh"
+FAKE_BIN="$TESTS_DIR/fake-bin"
+
+BASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/opkg-upgrade-tests.XXXXXX") || exit 1
+if [ "${KEEP_TMP:-0}" = 1 ]; then
+  trap 'echo "kept: $BASE_TMP"' EXIT
+else
+  trap 'rm -rf "$BASE_TMP"' EXIT
+fi
+trap 'exit 130' INT TERM
+
+ALL_TESTS="
+test_priority_order
+test_partial_failure_exits_2
+test_priority_failure_does_not_stop
+test_all_ok_exits_0
+test_nothing_to_do_exits_0
+test_configure_runs_first
+test_configure_failure_is_not_fatal
+test_no_changes_in_readonly_modes
+test_removal_list
+test_removal_failure_exits_2
+test_removal_list_is_sanitised
+test_installed_list_failure_exits_2
+test_comment_only_list_needs_no_installed_list
+test_removals_also_without_upgrades
+test_removal_needs_confirmation
+test_second_instance_is_refused
+test_missing_option_value_exits_1
+test_feed_update_failure_exits_1
+test_kernel_names_are_skipped
+test_json_summary_has_removed
+"
+
+###############################################################################
+# Helpers (run inside the subshell of one test)
+###############################################################################
+
+setup() {
+  T=$(mktemp -d "$BASE_TMP/t.XXXXXX") || exit 1
+  mkdir -p "$T/opkg"
+  FAKE_OPKG_DIR=$T/opkg
+  LOG_FILE=$T/log
+  LOCK_FILE=$T/lock
+  BACKUP_DIR=$T/backup
+  REMOVAL_LIST=$T/removed-packages
+  export FAKE_OPKG_DIR LOG_FILE LOCK_FILE BACKUP_DIR REMOVAL_LIST
+  FAILED=0
+}
+
+# upgradable NAME... : opkg list-upgradable reports NAME 1.0 -> 1.1
+upgradable() {
+  for p in "$@"; do
+    printf '%s - 1.0 - 1.1\n' "$p"
+  done >>"$T/opkg/upgradable"
+}
+
+installed()    { printf '%s\n' "$@" >>"$T/opkg/installed"; }
+fail_upgrade() { printf '%s\n' "$@" >>"$T/opkg/fail-upgrade"; }
+fail_remove()  { printf '%s\n' "$@" >>"$T/opkg/fail-remove"; }
+removal_list() { printf '%s\n' "$@" >>"$REMOVAL_LIST"; }
+
+# A hanging upgrader ends after TEST_TIMEOUT seconds (default 60) with
+# status 124 instead of stalling the suite (when the host has timeout).
+TIMEOUT=""
+command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout ${TEST_TIMEOUT:-60}"
+
+run_upgrader() {
+  PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$UPGRADER" "$@" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+}
+
+# calls_for CMD : package arguments of every "opkg CMD" call, in order
+calls_for() {
+  [ -f "$T/opkg/calls" ] || return 0
+  awk -v c="$1" '$1 == c { for (i = 2; i <= NF; i++) { printf "%s%s", sep, $i; sep = " " } }
+                 END { printf "\n" }' "$T/opkg/calls"
+}
+
+# first_call_line CMD : line number of the first "opkg CMD" call, 0 if none
+first_call_line() {
+  [ -f "$T/opkg/calls" ] || { echo 0; return 0; }
+  awk -v c="$1" '$1 == c { print NR; found = 1; exit } END { if (!found) print 0 }' "$T/opkg/calls"
+}
+
+json_line() {
+  grep '^{"upgraded":' "$T/out" | tail -n 1
+}
+
+fail() {
+  echo "    $*"
+  FAILED=1
+}
+
+expect_rc() {
+  [ "$RC" -eq "$1" ] || fail "exit status $RC, expected $1"
+}
+
+expect_eq() {
+  [ "$2" = "$3" ] || fail "$1: got '$3', expected '$2'"
+}
+
+expect_contains() {
+  case "$3" in
+    *"$2"*) ;;
+    *) fail "$1: '$2' not found in '$3'" ;;
+  esac
+}
+
+expect_no_changing_calls() {
+  if [ -f "$T/opkg/calls" ] && awk '$1 == "configure" || $1 == "upgrade" || $1 == "install" || $1 == "remove" { bad = 1 } END { exit !bad }' "$T/opkg/calls"; then
+    fail "$1: changing opkg call found: $(tr '\n' ';' <"$T/opkg/calls")"
+  fi
+}
+
+expect_log_warning() {
+  grep -F '[WARN]' "$LOG_FILE" 2>/dev/null | grep -Fq -- "$2" || fail "$1: no warning containing '$2' in the log"
+}
+
+###############################################################################
+# Tests
+###############################################################################
+
+test_priority_order() {
+  upgradable a b systemd c busybox
+  run_upgrader -y --priority "systemd busybox coreutils"
+  expect_rc 0
+  expect_eq "upgrade order" "systemd busybox a b c" "$(calls_for upgrade)"
+}
+
+test_partial_failure_exits_2() {
+  upgradable a b c
+  fail_upgrade b
+  run_upgrader -y
+  expect_rc 2
+  expect_eq "upgrade calls" "a b c" "$(calls_for upgrade)"
+}
+
+test_priority_failure_does_not_stop() {
+  upgradable a b systemd c busybox
+  fail_upgrade systemd
+  run_upgrader -y --priority "systemd busybox coreutils"
+  expect_rc 2
+  expect_eq "upgrade calls" "systemd busybox a b c" "$(calls_for upgrade)"
+}
+
+test_all_ok_exits_0() {
+  upgradable a b c
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "a b c" "$(calls_for upgrade)"
+}
+
+test_nothing_to_do_exits_0() {
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+test_configure_runs_first() {
+  upgradable a
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "first opkg call" "configure" "$(sed -n 1p "$T/opkg/calls" 2>/dev/null)"
+  c=$(first_call_line configure)
+  u=$(first_call_line update)
+  [ "$c" -gt 0 ] && [ "$u" -gt "$c" ] || fail "configure (line $c) must come before update (line $u)"
+}
+
+test_configure_failure_is_not_fatal() {
+  upgradable a
+  : >"$T/opkg/fail-configure"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  expect_log_warning "configure" "opkg configure"
+}
+
+test_no_changes_in_readonly_modes() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  for mode in --dry-run --list-upgrades --upgrade-check; do
+    rm -f "$T/opkg/calls"
+    run_upgrader "$mode"
+    expect_rc 0
+    expect_no_changing_calls "$mode"
+  done
+  rm -f "$T/opkg/calls"
+  run_upgrader -y --dry-run
+  expect_rc 0
+  expect_no_changing_calls "-y --dry-run"
+  grep -Fq 'Would remove old-a' "$LOG_FILE" || fail "dry-run does not log the removal of old-a"
+}
+
+test_removal_list() {
+  upgradable a
+  installed old-a old-b
+  removal_list old-a "# comment" "" old-b not-installed
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+  [ "$(first_call_line remove)" -gt "$(first_call_line upgrade)" ] || fail "removals must come after the upgrades"
+}
+
+test_removal_failure_exits_2() {
+  installed old-a old-b
+  removal_list old-a old-b
+  fail_remove old-b
+  run_upgrader -y --json --jsonl
+  expect_rc 2
+  expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+  j=$(json_line)
+  expect_contains "json" '"removed":["old-a"]' "$j"
+  expect_contains "json" '{"name":"old-b","from":"","to":"","reason":"remove_failed"}' "$j"
+  grep -Fqx '{"event":"remove","package":"old-a","status":"ok"}' "$T/out" || fail "no jsonl ok event for old-a"
+  grep -Fqx '{"event":"remove","package":"old-b","status":"fail"}' "$T/out" || fail "no jsonl fail event for old-b"
+}
+
+test_removal_list_is_sanitised() {
+  installed old-a old-b
+  printf 'old-a\r\nold-b   \nx; touch %s/pwned\n$(touch %s/pwned)\n`touch %s/pwned`\n--force-depends\n' \
+    "$T" "$T" "$T" >"$REMOVAL_LIST"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+  [ -e "$T/pwned" ] && fail "a line of the removal list was executed"
+  expect_log_warning "semicolon line" "x; touch"
+  expect_log_warning "command substitution line" '$(touch'
+  expect_log_warning "backquote line" '`touch'
+  expect_log_warning "option-like line" "--force-depends"
+}
+
+test_installed_list_failure_exits_2() {
+  installed old-a
+  removal_list old-a
+  : >"$T/opkg/fail-list-installed"
+  run_upgrader -y --json
+  expect_rc 2
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  j=$(json_line)
+  expect_contains "json" "{\"name\":\"$REMOVAL_LIST\",\"from\":\"\",\"to\":\"\",\"reason\":\"list_installed_failed\"}" "$j"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$j" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null ||
+      fail "json summary is not valid JSON: '$j'"
+  fi
+  grep -F '[ERROR]' "$LOG_FILE" 2>/dev/null | grep -Fq 'list-installed' ||
+    fail "no error about opkg list-installed in the log"
+}
+
+test_comment_only_list_needs_no_installed_list() {
+  removal_list "# nothing to remove" ""
+  : >"$T/opkg/fail-list-installed"
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "list-installed calls" "" "$(awk '$1 == "list-installed"' "$T/opkg/calls")"
+}
+
+test_removals_also_without_upgrades() {
+  installed old-a
+  removal_list old-a
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+  expect_eq "remove calls" "old-a" "$(calls_for remove)"
+}
+
+test_removal_needs_confirmation() {
+  installed old-a
+  removal_list old-a
+  run_upgrader
+  expect_rc 1
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+test_second_instance_is_refused() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  echo $$ >"$LOCK_FILE"
+  run_upgrader -y
+  expect_rc 1
+  [ -s "$T/opkg/calls" ] && fail "opkg was called: $(tr '\n' ';' <"$T/opkg/calls")"
+  expect_eq "lock file of the first instance" "$$" "$(cat "$LOCK_FILE" 2>/dev/null)"
+}
+
+test_missing_option_value_exits_1() {
+  upgradable a
+  for opt in --priority --removal-list --log-file --backup-dir --min-disk --min-mem; do
+    rm -f "$T/opkg/calls"
+    run_upgrader -y "$opt"
+    expect_rc 1
+    [ -s "$T/opkg/calls" ] && fail "$opt without value: opkg was called"
+  done
+}
+
+test_feed_update_failure_exits_1() {
+  upgradable a
+  : >"$T/opkg/fail-update"
+  run_upgrader -y
+  expect_rc 1
+  expect_eq "upgrade calls" "" "$(calls_for upgrade)"
+}
+
+test_kernel_names_are_skipped() {
+  upgradable kernel-image-4.10.12 kernel-module-x-4.10.12 kmod-y kernel a
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "upgrade calls" "a" "$(calls_for upgrade)"
+  rm -f "$T/opkg/calls"
+  run_upgrader -y --allow-kmods
+  expect_rc 0
+  expect_eq "upgrade calls with --allow-kmods" \
+    "kernel-image-4.10.12 kernel-module-x-4.10.12 kmod-y kernel a" "$(calls_for upgrade)"
+}
+
+test_json_summary_has_removed() {
+  upgradable a
+  installed old-a
+  removal_list old-a
+  run_upgrader -y --json
+  expect_rc 0
+  j=$(json_line)
+  expect_contains "json" '"upgraded":[{"name":"a","from":"1.0","to":"1.1"}],' "$j"
+  expect_contains "json" '"failed":[],' "$j"
+  expect_contains "json" '"skipped":[],' "$j"
+  expect_contains "json" '"summary":{"upgraded":1,"failed":0,"skipped":0},' "$j"
+  expect_contains "json" '"transaction":{"id":"' "$j"
+  expect_contains "json" '"meta":{"host":"' "$j"
+  case "$j" in
+    *'},"removed":["old-a"]}') ;;
+    *) fail "json does not end with the removed key: '$j'" ;;
+  esac
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$j" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null ||
+      fail "json summary is not valid JSON: '$j'"
+  fi
+}
+
+###############################################################################
+# Runner
+###############################################################################
+
+# Under busybox ash the upgrader also gets the BusyBox applets it uses on the
+# box (awk, sed, grep, ...) instead of the host tools.
+BB_DIR="$BASE_TMP/busybox-applets"
+setup_busybox_applets() {
+  bb=$(command -v busybox) || return 1
+  mkdir -p "$BB_DIR"
+  applets=$("$bb" --list 2>/dev/null)
+  for a in awk sed grep wc cat head tail cut sort tee date basename dirname mkdir rm cp tar uname tr; do
+    case "
+$applets
+" in
+      *"
+$a
+"*) ln -s "$bb" "$BB_DIR/$a" ;;
+    esac
+  done
+}
+
+TESTS=${*:-$ALL_TESTS}
+passed=0
+failed=0
+
+for label in sh dash busybox; do
+  case "$label" in
+    busybox)
+      bb=$(command -v busybox 2>/dev/null) || continue
+      "$bb" ash -c : 2>/dev/null || continue
+      setup_busybox_applets
+      SHELL_CMD="$bb ash"
+      RUN_PATH="$FAKE_BIN:$BB_DIR:$PATH"
+      name="busybox ash"
+      ;;
+    *)
+      sh_bin=$(command -v "$label" 2>/dev/null) || continue
+      SHELL_CMD=$sh_bin
+      RUN_PATH="$FAKE_BIN:$PATH"
+      name=$label
+      ;;
+  esac
+  for t in $TESTS; do
+    detail=$( (setup; $t; exit $FAILED) 2>&1 )
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      passed=$((passed + 1))
+      printf 'ok   %-12s %s\n' "$name" "$t"
+    else
+      failed=$((failed + 1))
+      printf 'FAIL %-12s %s\n' "$name" "$t"
+      [ -n "$detail" ] && printf '%s\n' "$detail"
+    fi
+  done
+done
+
+printf '%s passed, %s failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

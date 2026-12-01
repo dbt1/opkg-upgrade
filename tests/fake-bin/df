@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test double for df: reports plenty of free space so that the resource
+# check does not depend on the host.
+echo "Filesystem     1024-blocks Used Available Capacity Mounted on"
+echo "fakefs           4194304    0   4194304       0% /"

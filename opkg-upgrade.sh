@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.12
+VERSION_PATCH=1.15
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -25,6 +25,8 @@ SCRIPT_NAME=$(basename "$0")
 LOG_FILE=${LOG_FILE:-/tmp/opkg-upgrade.log}
 LOCK_FILE=${LOCK_FILE:-/var/lock/opkg-upgrade.lock}
 BACKUP_DIR=${BACKUP_DIR:-/tmp/opkg-backup}
+# Packages that left the image: one name per line, '#' starts a comment
+REMOVAL_LIST=${REMOVAL_LIST:-/usr/share/tuxbox/removed-packages}
 
 # Thresholds (tune for embedded)
 MIN_FREE_SPACE_KB=${MIN_FREE_SPACE_KB:-10240}   # 10 MB
@@ -44,6 +46,9 @@ SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
 SKIP_OPKG_UPDATE=0       # skip opkg update at start
 LIST_ONLY=0              # list upgradable and exit
 CHECK_ONLY=0             # silent check, exit 0=updates 1=none
+PRIORITY_PKGS=""         # upgraded first, in this order
+CONFIRMED=0              # the user already agreed to change the system
+LOCK_HELD=0              # this instance owns LOCK_FILE
 
 FALLBACK_NET=0            # enable soft network remediation for feeds
 FALLBACK_HOSTS=0          # allow writing to /etc/hosts when a resolvable IP is found
@@ -55,6 +60,10 @@ SKIPPED_LIST=""      # newline-separated "name|new|reason"
 UPGRADED_LIST=""     # newline-separated "name|old|new"
 FAILED_LIST=""       # newline-separated "name|old|new|reason"
 BACKED_UP_LIST=""    # newline-separated "name|backup_path"
+REMOVED_LIST=""      # newline-separated "name"
+
+NL='
+'
 
 # Transaction state
 TRANSACTION_ID=""
@@ -146,12 +155,13 @@ append_nl() {
   var="$1"
   line="$2"
   case "$var" in
-    UPGR_LIST|SKIPPED_LIST|UPGRADED_LIST|FAILED_LIST|BACKED_UP_LIST)
+    UPGR_LIST|SKIPPED_LIST|UPGRADED_LIST|FAILED_LIST|BACKED_UP_LIST|REMOVED_LIST)
+      # Only variable names reach eval; the value is never parsed as code.
       eval "cur=\${$var}"
       if [ -z "$cur" ]; then
-        eval "$var=\$(printf '%s' \"$line\")"
+        eval "$var=\$line"
       else
-        eval "$var=\$(printf '%s\n%s' \"$cur\" \"$line\")"
+        eval "$var=\$cur\$NL\$line"
       fi
       ;;
     *)
@@ -201,6 +211,7 @@ END {
 acquire_lock() {
   if have_cmd lock; then
     lock -n "$LOCK_FILE" || { log_err "Another instance is running (lock busy)."; exit 1; }
+    LOCK_HELD=1
     return 0
   fi
   if [ -f "$LOCK_FILE" ]; then
@@ -213,9 +224,13 @@ acquire_lock() {
     rm -f "$LOCK_FILE" 2>/dev/null
   fi
   echo $$ >"$LOCK_FILE" || { log_err "Cannot create lockfile."; exit 1; }
+  LOCK_HELD=1
 }
 
 release_lock() {
+  # A refused instance must not release the lock of the running one.
+  [ "$LOCK_HELD" -eq 1 ] || return 0
+  LOCK_HELD=0
   if have_cmd lock; then
     lock -u "$LOCK_FILE" 2>/dev/null || true
   fi
@@ -537,7 +552,7 @@ check_feeds_network() {
     log_err "One or more feeds remain unreachable. Aborting to avoid a broken state."
     log_warn "Hints: check DNS (resolv.conf/dnsmasq/router), firewall, or add a static hosts entry."
     log_warn "You can allow automatic remediation with: --fallback --fallback-hosts"
-    exit 3
+    exit 1
   fi
 
   return 0
@@ -555,7 +570,23 @@ opkg_update() {
   [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
   if [ $rc -ne 0 ]; then
     log_err "opkg update failed (rc=$rc)."
-    exit 2
+    exit 1
+  fi
+}
+
+# Configures packages that an interrupted run left unpacked but not
+# configured. A failure is not fatal: the upgrades may still succeed and a
+# later run tries again.
+finish_interrupted() {
+  log_info "Configuring packages left over by an interrupted run (opkg configure)..."
+  out=$(opkg configure 2>&1)
+  rc=$?
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" >>"$LOG_FILE"
+    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+  fi
+  if [ $rc -ne 0 ]; then
+    log_warn "opkg configure failed (rc=$rc); continuing."
   fi
 }
 
@@ -620,7 +651,7 @@ parse_list_upgradable() {
             pkg=$(trim_space "$pkg"); old=$(trim_space "$old"); new=$(trim_space "$new")
             [ -z "$pkg" ] && { log_dbg "Ignoring unparsable line: $line"; continue; }
             case "$pkg" in
-              kernel|kmod-*)
+              kernel|kernel-*|kmod-*)
                 if [ "$SKIP_KMOD" -eq 1 ]; then
                   append_nl SKIPPED_LIST "${pkg}|${new}|kernel_module"
                   log_warn "Skipping $pkg: kernel/kmod auto-upgrades disabled"
@@ -641,6 +672,24 @@ parse_list_upgradable() {
 $out
 EOF
   return 0
+}
+
+# Moves the packages named in PRIORITY_PKGS to the front of UPGR_LIST, in
+# the order given there; all others keep the order opkg listed them in.
+# Names that are not upgradable are ignored.
+order_upgrades() {
+  [ -z "$PRIORITY_PKGS" ] && return 0
+  [ -z "$UPGR_LIST" ] && return 0
+  UPGR_LIST=$(printf '%s\n' "$UPGR_LIST" | awk -F'|' -v prio="$PRIORITY_PKGS" '
+    { line[NR] = $0; name[NR] = $1 }
+    END {
+      n = split(prio, p, " ")
+      for (i = 1; i <= n; i++)
+        for (j = 1; j <= NR; j++)
+          if (!used[j] && name[j] == p[i]) { print line[j]; used[j] = 1 }
+      for (j = 1; j <= NR; j++)
+        if (!used[j]) print line[j]
+    }')
 }
 
 do_upgrade_one() {
@@ -754,6 +803,87 @@ EOF
   log_dbg "Processed $count candidate(s), $fail_count failed."
 }
 
+# Removes the installed packages named in REMOVAL_LIST. Runs after the
+# upgrades, so a package an upgrade already replaced is no longer installed
+# and is left alone. Only well-formed names (letters, digits, '+', '-', '.',
+# '_', starting with a letter or digit) are passed to opkg; other lines are
+# skipped with a warning.
+process_removals() {
+  [ -f "$REMOVAL_LIST" ] || { log_dbg "No removal list at $REMOVAL_LIST"; return 0; }
+  if [ ! -r "$REMOVAL_LIST" ]; then
+    log_warn "Cannot read removal list $REMOVAL_LIST"
+    return 0
+  fi
+
+  rm_wanted=""
+  # Strip comments and surrounding whitespace (including CR) per line.
+  rm_entries=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$REMOVAL_LIST")
+  while IFS= read -r rm_name; do
+    [ -z "$rm_name" ] && continue
+    case "$rm_name" in
+      [!A-Za-z0-9]*|*[!A-Za-z0-9+._-]*)
+        log_warn "Skipping malformed entry in $REMOVAL_LIST: $rm_name"
+        continue
+        ;;
+    esac
+    case " $rm_wanted " in
+      *" $rm_name "*) continue ;;
+    esac
+    rm_wanted="${rm_wanted:+$rm_wanted }$rm_name"
+  done <<EOF
+$rm_entries
+EOF
+  [ -z "$rm_wanted" ] && return 0
+
+  # Without the installed list nothing can be decided; treating every name
+  # as "not installed" would end the run as successful although the list
+  # was never applied.
+  rm_out=$(opkg list-installed 2>>"$LOG_FILE")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    log_err "opkg list-installed failed (rc=$rc); removal list $REMOVAL_LIST not applied."
+    append_nl FAILED_LIST "${REMOVAL_LIST}|||list_installed_failed"
+    return 1
+  fi
+  rm_installed=$(printf '%s\n' "$rm_out" | awk '{print $1}')
+
+  rm_todo=""
+  for rm_name in $rm_wanted; do
+    case "$NL$rm_installed$NL" in
+      *"$NL$rm_name$NL"*) rm_todo="${rm_todo:+$rm_todo }$rm_name" ;;
+      *) log_dbg "Not installed, nothing to remove: $rm_name" ;;
+    esac
+  done
+
+  [ -z "$rm_todo" ] && return 0
+  log_info "Packages to remove (no longer part of the image): $rm_todo"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    for rm_name in $rm_todo; do
+      log_info "[dry-run] Would remove $rm_name"
+    done
+    return 0
+  fi
+
+  confirm_or_exit "Remove these packages?"
+
+  for rm_name in $rm_todo; do
+    out=$(opkg remove "$rm_name" 2>&1)
+    rc=$?
+    printf '%s\n' "$out" >>"$LOG_FILE"
+    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+    if [ $rc -eq 0 ]; then
+      log_info "Removed: $rm_name"
+      append_nl REMOVED_LIST "$rm_name"
+      emit_jsonl event=remove package="$rm_name" status=ok
+    else
+      log_err "FAILED to remove: $rm_name (rc=$rc)"
+      append_nl FAILED_LIST "${rm_name}|||remove_failed"
+      emit_jsonl event=remove package="$rm_name" status=fail
+    fi
+  done
+}
+
 ###############################################################################
 # JSON summary
 ###############################################################################
@@ -811,6 +941,18 @@ EOF
 
   host=$(uname -n 2>/dev/null || echo unknown)
   printf '"meta":{"host":"%s","script":"%s","version":"%s"}' "$host" "$SCRIPT_NAME" "$SCRIPT_VERSION"
+
+  printf ',"removed":['
+  first=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if [ $first -eq 0 ]; then printf ','; fi
+    printf '"%s"' "$line"
+    first=0
+  done <<EOF
+$REMOVED_LIST
+EOF
+  printf ']'
   printf '}\n'
 }
 
@@ -837,6 +979,9 @@ Usage: $SCRIPT_NAME [options]
       --keep-backups      Keep backups after successful upgrade
       --allow-downgrades  Allow package downgrades
       --allow-kmods       Allow kernel/kmod auto-upgrades (dangerous)
+      --priority "P..."   Upgrade these packages first, in this order
+      --removal-list F    Remove installed packages named in F
+                          (default: $REMOVAL_LIST)
       --log-file F        Use alternate log file (default: $LOG_FILE)
       --backup-dir D      Backup directory (default: $BACKUP_DIR)
       --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
@@ -844,6 +989,12 @@ Usage: $SCRIPT_NAME [options]
       --fallback          Enable network remediation (probe feeds, attempt IP resolution)
       --fallback-hosts    Additionally allow adding entries to /etc/hosts (with backup)
   -h, --help              Show this help
+
+Exit status of an upgrade run:
+  0  everything requested was done, or nothing was to do
+  1  the run could not start or was aborted
+  2  the run finished, but at least one package failed to upgrade or
+     to be removed
 
 Examples:
   $SCRIPT_NAME -u && echo 'upgrades available' || echo 'up-to-date'
@@ -855,6 +1006,17 @@ EOF
 
 parse_args() {
   while [ $# -gt 0 ]; do
+    # "shift 2" without a value aborts dash with status 2 and makes
+    # BusyBox ash loop forever; refuse such a call as a failed start.
+    case "$1" in
+      --priority|--removal-list|--log-file|--backup-dir|--min-disk|--min-mem)
+        if [ $# -lt 2 ]; then
+          log_err "Option $1 needs a value."
+          print_usage
+          exit 1
+        fi
+        ;;
+    esac
     case "$1" in
       -V|--version) printf '%s v%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
       -y|--yes) ASSUME_YES=1; shift ;;
@@ -870,6 +1032,8 @@ parse_args() {
       --keep-backups) KEEP_BACKUPS=1; shift ;;
       --allow-downgrades) ALLOW_DOWNGRADES=1; shift ;;
       --allow-kmods) SKIP_KMOD=0; shift ;;
+      --priority) PRIORITY_PKGS="$2"; shift 2 ;;
+      --removal-list) REMOVAL_LIST="$2"; shift 2 ;;
       --fallback) FALLBACK_NET=1; shift ;;
       --fallback-hosts) FALLBACK_NET=1; FALLBACK_HOSTS=1; shift ;;
       --log-file) LOG_FILE="$2"; shift 2 ;;
@@ -882,14 +1046,16 @@ parse_args() {
   done
 }
 
+# Asks once per run; a later call after a "yes" returns at once.
 confirm_or_exit() {
   [ "$ASSUME_YES" -eq 1 ] && return 0
+  [ "$CONFIRMED" -eq 1 ] && return 0
   if [ -t 0 ]; then
-    printf "Proceed with upgrade? [y/N] "
+    printf '%s [y/N] ' "${1:-Proceed with upgrade?}"
     read -r a
     case "$a" in
-      y|Y|yes|YES) return 0 ;;
-      *) log_info "Aborted by user."; exit 0 ;;
+      y|Y|yes|YES) CONFIRMED=1; return 0 ;;
+      *) log_info "Aborted by user."; exit 1 ;;
     esac
   else
     log_err "Non-interactive session without --yes. Aborting."
@@ -924,6 +1090,9 @@ main() {
   ensure_root
   check_binaries
   check_resources
+  if [ "$DRY_RUN" -eq 0 ] && [ "$LIST_ONLY" -eq 0 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+    finish_interrupted
+  fi
   check_network
   check_feeds_network
 
@@ -933,6 +1102,7 @@ main() {
     log_info "Skipping opkg update (--no-opkg-update)"
   fi
   parse_list_upgradable
+  order_upgrades
 
   cand=0; skipcnt=0
   [ -n "$UPGR_LIST" ] && cand=$(printf '%s\n' "$UPGR_LIST" | wc -l | awk '{print $1}')
@@ -946,50 +1116,61 @@ main() {
 
   if [ "$cand" -eq 0 ]; then
     log_info "System is up-to-date."
+    if [ "$LIST_ONLY" -eq 1 ]; then
+      if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi
+      exit 0
+    fi
+  else
+    log_info "Upgradable packages: $cand (skipped upfront: $skipcnt)"
+    if [ "$QUIET" -eq 0 ]; then
+      print_table "$UPGR_LIST"
+      if [ -n "$SKIPPED_LIST" ]; then
+        printf '\nSkipped (pre-check):\n'
+        while IFS= read -r line; do
+          [ -z "$line" ] && continue
+          pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
+          printf '  - %s: -> %s (%s)\n' "$pkg" "$new" "$reason"
+        done <<EOF
+$SKIPPED_LIST
+EOF
+      fi
+    fi
+
+    # list-only mode: print and exit
+    [ "$LIST_ONLY" -eq 1 ] && exit 0
+
+    [ "$DRY_RUN" -eq 1 ] || confirm_or_exit
+    perform_upgrades
+  fi
+
+  process_removals
+
+  if [ "$cand" -eq 0 ] && [ -z "$REMOVED_LIST" ] && [ -z "$FAILED_LIST" ]; then
     if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi
     exit 0
   fi
 
-  log_info "Upgradable packages: $cand (skipped upfront: $skipcnt)"
-  if [ "$QUIET" -eq 0 ]; then
-    print_table "$UPGR_LIST"
-    if [ -n "$SKIPPED_LIST" ]; then
-      printf '\nSkipped (pre-check):\n'
-      while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        pkg=${line%%|*}; rest=${line#*|}; new=${rest%%|*}; reason=${rest##*|}
-        printf '  - %s: -> %s (%s)\n' "$pkg" "$new" "$reason"
-      done <<EOF
-$SKIPPED_LIST
-EOF
-    fi
-  fi
-
-  # list-only mode: print and exit
-  [ "$LIST_ONLY" -eq 1 ] && exit 0
-
-  [ "$DRY_RUN" -eq 1 ] || confirm_or_exit
-  perform_upgrades
-
-  ucnt=0; fcnt=0
+  ucnt=0; fcnt=0; rcnt=0
   [ -n "$UPGRADED_LIST" ] && ucnt=$(printf '%s\n' "$UPGRADED_LIST" | wc -l | awk '{print $1}')
   [ -n "$FAILED_LIST" ]   && fcnt=$(printf '%s\n' "$FAILED_LIST"   | wc -l | awk '{print $1}')
-  log_info "Done: upgraded=$ucnt failed=$fcnt skipped=$skipcnt"
+  [ -n "$REMOVED_LIST" ]  && rcnt=$(printf '%s\n' "$REMOVED_LIST"  | wc -l | awk '{print $1}')
+  log_info "Done: upgraded=$ucnt failed=$fcnt skipped=$skipcnt removed=$rcnt"
 
-  opkg list-changed-conffiles >/tmp/opkg-changed.$$ 2>/dev/null || true
-  if [ -s /tmp/opkg-changed.$$ ]; then
+  changed=$(opkg list-changed-conffiles 2>/dev/null)
+  if [ -n "$changed" ]; then
     log_warn "Changed config files detected (manual merge may be required):"
     if [ "$QUIET" -eq 0 ]; then
-      cat /tmp/opkg-changed.$$
+      printf '%s\n' "$changed"
     fi
   fi
-  rm -f /tmp/opkg-changed.$$ 2>/dev/null
 
   if [ "$JSON_SUMMARY" -eq 1 ]; then
     print_json_summary
   fi
 
   log_info "===== $SCRIPT_NAME end ====="
+  # Partial failure: the run finished, but not everything was done.
+  [ -n "$FAILED_LIST" ] && exit 2
   exit 0
 }
 

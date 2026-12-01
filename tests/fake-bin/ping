@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test double for ping: the network is always reachable, nothing is sent.
+exit 0

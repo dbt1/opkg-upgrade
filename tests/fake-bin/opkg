@@ -1,0 +1,63 @@
+#!/bin/sh
+# Test double for opkg, driven by files in $FAKE_OPKG_DIR:
+#   upgradable      text printed by "opkg list-upgradable"
+#   installed       package names reported as installed, one per line
+#   fail-upgrade    names for which "opkg upgrade" fails, one per line
+#   fail-remove     names for which "opkg remove" fails, one per line
+#   fail-update     if present, "opkg update" fails
+#   fail-configure  if present, "opkg configure" fails
+#   fail-list-installed  if present, "opkg list-installed" fails
+# Every invocation is appended to $FAKE_OPKG_DIR/calls as one line.
+
+d=${FAKE_OPKG_DIR:?FAKE_OPKG_DIR is not set}
+printf '%s\n' "$*" >>"$d/calls"
+
+listed() {
+  [ -f "$d/$1" ] && grep -Fqx -- "$2" "$d/$1"
+}
+
+cmd=$1
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  update)
+    if [ -f "$d/fail-update" ]; then
+      echo "Collected errors:"
+      echo " * opkg_download: Failed to download feed index."
+      exit 1
+    fi
+    ;;
+  configure)
+    if [ -f "$d/fail-configure" ]; then
+      echo "Collected errors:"
+      echo " * pkg_run_script: postinst failed."
+      exit 1
+    fi
+    ;;
+  list-upgradable)
+    [ -f "$d/upgradable" ] && cat "$d/upgradable"
+    ;;
+  list-installed)
+    if [ -f "$d/fail-list-installed" ]; then
+      echo "opkg_conf_load: Could not lock /run/opkg.lock: Resource temporarily unavailable." >&2
+      exit 255
+    fi
+    if [ -f "$d/installed" ]; then
+      while IFS= read -r n; do
+        [ -n "$n" ] && printf '%s - 1.0\n' "$n"
+      done <"$d/installed"
+    fi
+    ;;
+  upgrade|remove)
+    rc=0
+    for p in "$@"; do
+      if listed "fail-$cmd" "$p"; then
+        echo "Collected errors:"
+        echo " * $cmd of $p failed."
+        rc=1
+      fi
+    done
+    exit $rc
+    ;;
+esac
+exit 0

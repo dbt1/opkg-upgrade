@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double for id: the upgrader only asks for the user id and must
+# believe it runs as root.
+echo 0

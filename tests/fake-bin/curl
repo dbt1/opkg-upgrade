@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test double for curl: every feed URL answers, nothing is sent.
+exit 0
