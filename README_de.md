@@ -233,9 +233,11 @@ und ` * system-update: <Text>` aus (`some packages failed, see <Logdatei>`,
 auf einer eigenen Zeile, auch wenn die letzte Zeile des Upgraders nicht
 abgeschlossen war. Die dort und in der `[Warn]`-Zeile genannte Logdatei
 ist die mit `--log-file` angegebene, sonst `LOG_FILE` oder
-`/tmp/opkg-upgrade.log`. Die Paketverwaltung der GUI wertet den
-Exit-Status nicht aus; sie wertet einen Lauf als fehlgeschlagen, wenn eine
-Zeile der Ausgabe `Collected errors:` enthält.
+`/tmp/opkg-upgrade.log`. Die Paketverwaltung der GUI nimmt den Exit-Status
+als Ergebnis des Laufs und meldet jeden Status ungleich `0` als
+fehlgeschlagene Aktualisierung. Die zwei Zeilen bringen den Grund in die
+Ausgabe, die sie anzeigt, in der Form, in der opkg seine eigenen Fehler
+zusammenfasst.
 
 ---
 

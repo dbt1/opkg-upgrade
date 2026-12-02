@@ -35,8 +35,10 @@ for arg in "$@"; do
     esac
 done
 
-# gui_error TEXT : the GUI marks a run as failed when a line of the output
-# contains "Collected errors:"; its exit status is not used.
+# gui_error TEXT : print the reason of a failed run as an error summary in
+# opkg's own form ("Collected errors:"), ahead of the status line. The
+# result of the run is the exit status; the GUI's package manager reads it
+# and shows the output.
 gui_error() {
     printf 'Collected errors:\n * system-update: %s\n' "$1"
 }

@@ -209,8 +209,10 @@ output and before the status line, the two lines `Collected errors:` and
 on a line of its own, also when the upgrader's last line was unfinished.
 The log file named there and in the `[Warn]` line is the one given with
 `--log-file`, else `LOG_FILE` or `/tmp/opkg-upgrade.log`. The package
-manager of the GUI does not use the exit status; it treats a run as
-failed when a line of the output contains `Collected errors:`.
+manager of the GUI takes the exit status as the result of the run and
+reports every status other than `0` as a failed upgrade. The two lines
+put the reason into the output it shows, in the form opkg uses for its
+own errors.
 
 ---
 
