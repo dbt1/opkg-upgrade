@@ -72,6 +72,9 @@ test_json_summary_has_removed
 test_no_recommends_flag
 test_recommends_default_unchanged
 test_no_recommends_on_forced_downgrade
+test_no_recommends_left_to_opkg_conf_dir
+test_no_recommends_left_to_opkg_conf_file
+test_no_recommends_ignores_a_commented_option
 test_downgrade_retry_after_status_0
 test_refused_downgrade_is_skipped
 test_package_removed_by_opkg_is_not_upgraded
@@ -945,6 +948,42 @@ test_no_recommends_on_forced_downgrade() {
   calls=";$(calls_lines)"
   expect_contains "calls" ";install --force-downgrade a;" "$calls"
   grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option in a default run: $(calls_lines)"
+}
+
+# opkg turns a boolean option on whenever a configuration line names it and
+# reports "Duplicate boolean option" on every call that names it again.
+test_no_recommends_left_to_opkg_conf_dir() {
+  mkdir -p "$OPKG_CONF_DIR"
+  printf 'dest root /\noption no_install_recommends 1\n' >"$OPKG_CONF_DIR/opkg.conf"
+  upgradable a b
+  refuse_downgrade a
+  run_upgrader -y --allow-downgrades --no-recommends
+  expect_rc 0
+  grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option although the configuration sets it: $(calls_lines)"
+  calls=";$(calls_lines)"
+  expect_contains "calls" ";upgrade a;" "$calls"
+  expect_contains "calls" ";install --force-downgrade a;" "$calls"
+  expect_contains "calls" ";upgrade b;" "$calls"
+  expect_eq "note in the log" "1" "$(grep -Fc "opkg's configuration" "$LOG_FILE")"
+}
+
+test_no_recommends_left_to_opkg_conf_file() {
+  printf '  option   no_install_recommends\n' >"$OPKG_CONF"
+  upgradable a
+  run_upgrader -y --no-recommends
+  expect_rc 0
+  grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option although the configuration sets it: $(calls_lines)"
+  expect_contains "calls" ";upgrade a;" ";$(calls_lines)"
+}
+
+test_no_recommends_ignores_a_commented_option() {
+  mkdir -p "$OPKG_CONF_DIR"
+  printf '# option no_install_recommends 1\noption no_install_recommends_x 1\noption autoremove 1\n' >"$OPKG_CONF_DIR/opkg.conf"
+  upgradable a
+  run_upgrader -y --no-recommends
+  expect_rc 0
+  expect_contains "calls" ";--no-install-recommends upgrade a;" ";$(calls_lines)"
+  grep -Fq "opkg's configuration" "$LOG_FILE" && fail "note without the option in the configuration"
 }
 
 test_downgrade_retry_after_status_0() {

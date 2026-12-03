@@ -185,6 +185,9 @@ Empfehlungen nach. Mit `--no-recommends` erhält jeder Aufruf, der ein
 Paket installiert oder aktualisiert (auch das erzwungene Downgrade), die
 opkg-Option `--no-install-recommends`; die übrigen opkg-Aufrufe bleiben
 unverändert. Das installierte opkg muss diese Option kennen.
+Setzt die opkg-Konfiguration `option no_install_recommends` schon selbst,
+lässt das Skript die Option weg: opkg meldet sonst bei jedem Aufruf
+„Duplicate boolean option“.
 
 ---
 

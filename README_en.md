@@ -162,6 +162,9 @@ of every package it upgrades. With `--no-recommends`, each call that
 installs or upgrades a package (also the forced downgrade) gets opkg's
 `--no-install-recommends`; the other opkg calls stay as they are. The
 installed opkg must know that option.
+If opkg's configuration already sets `option no_install_recommends`, the
+script leaves the option out: opkg would otherwise report "Duplicate
+boolean option" on every call.
 
 ---
 

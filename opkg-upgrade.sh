@@ -48,6 +48,7 @@ BACKUP_ENABLED=1
 KEEP_BACKUPS=0
 ALLOW_DOWNGRADES=0
 NO_RECOMMENDS=0          # pass --no-install-recommends to calls that install or upgrade
+CONF_NO_RECOMMENDS=0     # opkg's configuration already sets no_install_recommends
 SKIP_KMOD=1              # default: skip kernel/kmod auto-upgrades
 SKIP_OPKG_UPDATE=0       # skip opkg update at start
 LIST_ONLY=0              # list upgradable and exit
@@ -494,6 +495,26 @@ check_network() {
 
 
 ###############################################################################
+# opkg configuration
+###############################################################################
+
+# opkg_conf_sets_no_recommends : does opkg's configuration switch recommended
+# packages off? opkg turns a boolean option on whenever a line names it,
+# whatever value follows, and prints "Duplicate boolean option" on every
+# call whose command line names it again.
+opkg_conf_sets_no_recommends() {
+  for conf in "$OPKG_CONF_DIR"/*.conf "$OPKG_CONF"; do
+    [ -f "$conf" ] || continue
+    awk '
+      /^[[:space:]]*#/ { next }
+      $1 == "option" && $2 == "no_install_recommends" { found = 1 }
+      END { exit found ? 0 : 1 }
+    ' "$conf" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+###############################################################################
 # Feed URL inspection + DNS/HTTP fallback
 ###############################################################################
 
@@ -923,7 +944,8 @@ do_upgrade_one() {
 
   # Unquoted on purpose: empty without the option, so the call is unchanged.
   rec_opt=""
-  [ "$NO_RECOMMENDS" -eq 1 ] && rec_opt="--no-install-recommends"
+  [ "$NO_RECOMMENDS" -eq 1 ] && [ "$CONF_NO_RECOMMENDS" -eq 0 ] &&
+    rec_opt="--no-install-recommends"
 
   out=$(opkg $rec_opt upgrade "$pkg" 2>&1)
   rc=$?
@@ -1392,6 +1414,10 @@ main() {
   [ "$ALLOW_DOWNGRADES" -eq 1 ] && log_warn "Downgrades allowed"
   [ "$SKIP_KMOD" -eq 1 ] && log_info "Kernel/kmod auto-upgrades are disabled (use --allow-kmods to enable)"
   [ "$NO_RECOMMENDS" -eq 1 ] && log_info "Recommended packages are not installed (--no-recommends)"
+  if [ "$NO_RECOMMENDS" -eq 1 ] && opkg_conf_sets_no_recommends; then
+    CONF_NO_RECOMMENDS=1
+    log_info "opkg's configuration already says so; the option is not passed again"
+  fi
   # Read-only modes must not write the hosts file.
   if [ "$FALLBACK_NET" -eq 1 ] &&
      { [ "$DRY_RUN" -eq 1 ] || [ "$LIST_ONLY" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; }; then
