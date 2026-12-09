@@ -83,6 +83,7 @@ This version specifically addresses the weaknesses that repeatedly lead to failu
 - **Downgrade support** – optionally activatable
 - **Flexible** – interactive or fully automatic
 - **Robust** – detects and handles storage, network, and dependency problems
+- **Clean-up** – `opkg-autoremove` removes dependencies that nothing needs any more
 
 ---
 
@@ -94,6 +95,9 @@ install -m 755 opkg-upgrade.sh /usr/sbin/opkg-upgrade
 
 # Create symlink (optional)
 ln -sf /usr/sbin/opkg-upgrade /usr/sbin/opkg-upgrade.sh
+
+# Remove packages nothing needs (optional; the GUI looks for it here)
+install -m 755 opkg-autoremove /usr/bin/opkg-autoremove
 ```
 
 ---
@@ -250,6 +254,96 @@ another-old-package   # trailing comments are fine
   (failure `removal-list`, reason `unreadable`). A file given with
   `--removal-list` that does not exist ends the run with status `1` before
   anything is changed; the default list may be missing.
+
+---
+
+## Removing packages nothing needs
+
+`opkg-autoremove` is a separate script; `opkg-upgrade.sh` does not call
+it. It removes the packages that opkg installed only as dependencies and
+that nothing needs any more.
+
+opkg marks a package that it installed only because another package
+needed it with `Auto-Installed: yes`. In opkg 0.5.0,
+`opkg remove --autoremove <name>` takes along such packages that
+`<name>` alone needed, but only one step deep: a package that only those
+needed stays installed. `opkg-autoremove` removes every auto-installed
+package that no installed package depends on (`Depends`, `Pre-Depends`)
+or recommends (`Recommends`), and goes on until nothing more can go. Of
+alternatives (`a | b`), both count as needed; `Suggests` does not count.
+
+On the box, run it as root, like opkg:
+
+```bash
+# list what would be removed, change nothing
+opkg-autoremove --dry-run
+
+# remove it, without asking
+opkg-autoremove
+```
+
+`--dry-run` (`-n`) prints one package name per line, in the order in
+which they would be removed, or nothing when there is nothing to remove.
+A real run prints one line for each package that it removes or that opkg
+keeps; opkg's own output is not shown. For example, after a removal left
+two auto-installed libraries behind:
+
+```
+$ opkg-autoremove --dry-run
+libdw1
+libz1
+$ opkg-autoremove
+opkg-autoremove: removed libdw1
+opkg-autoremove: removed libz1
+```
+
+Afterwards `opkg-autoremove --dry-run` prints nothing, unless opkg kept a
+package.
+
+These packages stay:
+
+- packages installed by name (`opkg install <name>`; opkg marks them
+  `user` in its status file),
+- held packages (`opkg flag hold <name>`), essential packages and
+  packages that are not completely installed,
+- every package that a remaining package depends on or recommends, also
+  by a name it provides (`Provides`),
+- packages that need each other: opkg removes neither while the other is
+  installed.
+
+opkg has the last word: the script calls `opkg remove <name>` once for
+each package it would remove. A package that opkg does not remove stays,
+and so does everything it needs; the script prints
+`opkg-autoremove: kept <name>, opkg did not remove it` and goes on with
+the rest. To see opkg's reason, run `opkg remove <name>` by hand.
+
+The script exits with `0` when it is done, also when there was nothing
+to remove or opkg kept a package, so `0` does not mean that everything
+was removed. It exits with `1` when it is called wrongly or the status
+file cannot be read. It also exits with `1` when another opkg run holds
+opkg's lock; it then prints
+`opkg-autoremove: stopped, another opkg run holds the lock`. Run it
+again once the other run has ended.
+
+The status file is `/var/lib/opkg/status`; `OPKG_STATUS_FILE` names
+another one. Use that only with `--dry-run`: without it, the script
+calls the local opkg for the packages it found in that file. With
+`--dry-run` it checks a copy of a box's status file on another machine,
+which needs only `sh` and `awk`. Copy `/var/lib/opkg/status` from the
+box to `status` in the directory of this repository, then:
+
+```bash
+OPKG_STATUS_FILE=status sh opkg-autoremove --dry-run
+```
+
+In Tuxbox images, the opkg package installs the script as
+`/usr/bin/opkg-autoremove`. The package manager of the GUI (Neutrino)
+runs it after every removal, regardless of the exit status of
+`opkg remove --autoremove <name>`: opkg 0.5.0 ends with status 255 after
+a complete removal, for example when the removed package recommends a
+package that is not installed. The script's lines appear in the window
+that shows the removal. If the file is missing, the GUI removes packages
+with `opkg remove --autoremove <name>` alone.
 
 ---
 
