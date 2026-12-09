@@ -1,5 +1,6 @@
 #!/bin/sh
-# Test suite for opkg-upgrade.sh and the system-update wrapper.
+# Test suite for opkg-upgrade.sh, the system-update wrapper and
+# opkg-autoremove.
 #
 # Every test runs the scripts once per available shell (sh, dash,
 # busybox ash) with the fakes from tests/fake-bin first on PATH, so no
@@ -13,6 +14,10 @@ TESTS_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
 ROOT=$(dirname "$TESTS_DIR")
 UPGRADER="$ROOT/opkg-upgrade.sh"
 WRAPPER="$ROOT/system-update"
+AUTOREMOVE="$ROOT/opkg-autoremove"
+
+# The fake opkg edits the status file this names; never a real one.
+unset OPKG_STATUS_FILE
 FAKE_BIN="$TESTS_DIR/fake-bin"
 
 BASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/opkg-upgrade-tests.XXXXXX") || exit 1
@@ -98,6 +103,19 @@ test_wrapper_gui_lines_start_on_their_own_line
 test_wrapper_keeps_the_terminal_for_the_upgrader
 test_wrapper_ok_adds_no_error_lines
 test_wrapper_error_lines_come_before_status_line
+test_autoremove_takes_the_whole_chain
+test_autoremove_keeps_what_others_need
+test_autoremove_leaves_named_held_and_unfinished_packages
+test_autoremove_counts_dependents_still_present
+test_autoremove_dry_run_changes_nothing
+test_autoremove_kept_package_keeps_its_needs
+test_autoremove_nothing_to_do
+test_autoremove_reads_all_record_shapes
+test_autoremove_unreadable_status_exits_1
+test_autoremove_usage_error_exits_1
+test_autoremove_stops_while_opkg_is_locked
+test_autoremove_configuration_left_counts_as_removed
+test_autoremove_own_virtual_name_does_not_keep_a_package
 "
 
 ###############################################################################
@@ -195,6 +213,32 @@ first_call_line() {
   [ -f "$T/opkg/calls" ] || { echo 0; return 0; }
   awk -v c="$1" '{ s = 1; while (s < NF && $s ~ /^-/) s++ }
                  $s == c { print NR; found = 1; exit } END { if (!found) print 0 }' "$T/opkg/calls"
+}
+
+# pkg NAME STATUS [FIELD...] : appends a record to the status file of
+# opkg-autoremove; STATUS is the part after "Status: install ", FIELDs
+# are whole lines such as "Depends: a" or "Auto-Installed: yes"
+pkg() {
+  n=$1 st=$2
+  shift 2
+  {
+    printf 'Package: %s\nVersion: 1.0\n' "$n"
+    for f in "$@"; do printf '%s\n' "$f"; done
+    printf 'Status: install %s\nArchitecture: all\n\n' "$st"
+  } >>"$T/status"
+}
+
+# run_autoremove [ARG...] : opkg-autoremove on $T/status
+run_autoremove() {
+  [ -f "$T/status" ] || : >"$T/status"
+  OPKG_STATUS_FILE=$T/status PATH="$RUN_PATH" $TIMEOUT $SHELL_CMD "$AUTOREMOVE" "$@" \
+    </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+}
+
+# left : the package names still in $T/status, space-separated
+left() {
+  awk '/^Package:/ { printf "%s%s", sep, $2; sep = " " } END { printf "\n" }' "$T/status"
 }
 
 json_line() {
@@ -1260,6 +1304,160 @@ test_wrapper_error_lines_come_before_status_line() {
   expect_eq "output order" "stub upgrader output|Collected errors:| * system-update: update aborted, see $LOG_FILE|" \
     "$(sed -n '1,3p' "$T/out" | tr '\n' '|')"
   expect_contains "status line last" "Error" "$(tail -n 1 "$T/out")"
+}
+
+test_autoremove_takes_the_whole_chain() {
+  # lib1 needs virt, which lib2 provides; lib2 needs lib3
+  pkg lib3 "ok installed" "Auto-Installed: yes"
+  pkg lib2 "ok installed" "Provides: virt (= 1.0)" "Depends: lib3 (>= 1.0)" "Auto-Installed: yes"
+  pkg lib1 "ok installed" "Depends: virt" "Auto-Installed: yes"
+  pkg base "user installed"
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals in order" "lib1 lib2 lib3" "$(calls_for remove)"
+  expect_eq "output" "opkg-autoremove: removed lib1|opkg-autoremove: removed lib2|opkg-autoremove: removed lib3|" \
+    "$(tr '\n' '|' <"$T/out")"
+  expect_eq "left" "base" "$(left)"
+}
+
+test_autoremove_keeps_what_others_need() {
+  pkg shared "ok installed" "Auto-Installed: yes"
+  pkg rec "ok installed" "Auto-Installed: yes"
+  pkg alt1 "ok installed" "Auto-Installed: yes"
+  pkg alt2 "ok installed" "Auto-Installed: yes"
+  pkg pre "ok installed" "Auto-Installed: yes"
+  pkg other "user installed" "Depends: shared, alt1 | alt2" "Recommends: rec" "Pre-Depends: pre"
+  pkg orphan "ok installed" "Auto-Installed: yes"
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals" "orphan" "$(calls_for remove)"
+  expect_eq "left" "shared rec alt1 alt2 pre other" "$(left)"
+}
+
+test_autoremove_leaves_named_held_and_unfinished_packages() {
+  pkg named "user installed"
+  pkg unfinished "ok unpacked" "Auto-Installed: yes"
+  pkg essential "ok installed" "Essential: yes" "Auto-Installed: yes"
+  # opkg writes a held package as "install hold installed"
+  pkg held "hold installed" "Auto-Installed: yes"
+  run_autoremove
+  expect_rc 0
+  expect_eq "opkg remove calls" 0 "$(count_calls remove)"
+  expect_eq "output" "" "$(cat "$T/out")"
+}
+
+test_autoremove_counts_dependents_still_present() {
+  # an unpacked package still needs its dependency; a package that is
+  # gone with only its configuration files left needs nothing
+  pkg needed "ok installed" "Auto-Installed: yes"
+  pkg freed "ok installed" "Auto-Installed: yes"
+  pkg half "ok unpacked" "Depends: needed"
+  printf 'Package: old\nDepends: freed\nStatus: deinstall ok config-files\n\n' >>"$T/status"
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals" "freed" "$(calls_for remove)"
+}
+
+test_autoremove_dry_run_changes_nothing() {
+  pkg lib2 "ok installed" "Auto-Installed: yes"
+  pkg lib1 "ok installed" "Depends: lib2" "Auto-Installed: yes"
+  cp "$T/status" "$T/status.before"
+  run_autoremove --dry-run
+  expect_rc 0
+  expect_eq "listed" "lib1|lib2|" "$(tr '\n' '|' <"$T/out")"
+  expect_eq "opkg calls" 0 "$(count_calls remove)"
+  cmp -s "$T/status" "$T/status.before" || fail "status file changed"
+  run_autoremove -n
+  expect_eq "short option" "lib1|lib2|" "$(tr '\n' '|' <"$T/out")"
+}
+
+test_autoremove_kept_package_keeps_its_needs() {
+  # opkg keeps lib1, so lib2, which only lib1 needs, is not tried
+  pkg lib2 "ok installed" "Auto-Installed: yes"
+  pkg lib1 "ok installed" "Depends: lib2" "Auto-Installed: yes"
+  pkg orphan "ok installed" "Auto-Installed: yes"
+  fail_remove lib1
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals tried" "lib1 orphan" "$(calls_for remove)"
+  expect_contains "kept line" "opkg-autoremove: kept lib1, opkg did not remove it" "$(cat "$T/out")"
+  expect_contains "removed line" "opkg-autoremove: removed orphan" "$(cat "$T/out")"
+  # in the window of the GUI's package manager this line reads as a
+  # failed removal
+  grep -q 'Collected errors' "$T/out" && fail "opkg error lines in the output"
+  expect_eq "left" "lib2 lib1" "$(left)"
+}
+
+test_autoremove_nothing_to_do() {
+  pkg base "user installed" "Depends: lib"
+  pkg lib "ok installed" "Auto-Installed: yes"
+  run_autoremove
+  expect_rc 0
+  expect_eq "output" "" "$(cat "$T/out")$(cat "$T/err")"
+  expect_eq "opkg calls" 0 "$(count_calls remove)"
+  : >"$T/status"
+  run_autoremove
+  expect_rc 0
+  expect_eq "empty status file" "" "$(cat "$T/out")$(cat "$T/err")"
+}
+
+test_autoremove_reads_all_record_shapes() {
+  # conffile lines (one of them looks like a field), fields in another
+  # order, no blank line at the end
+  pkg other "ok installed" "Auto-Installed: yes"
+  printf 'Package: conf\nAuto-Installed: yes\nStatus: install ok installed\nConffiles:\n /etc/conf.cfg 0123\n Depends: other\n\n' >>"$T/status"
+  printf 'Package: last\nStatus: install ok installed\nAuto-Installed: yes' >>"$T/status"
+  run_autoremove --dry-run
+  expect_rc 0
+  expect_eq "listed" "other|conf|last|" "$(tr '\n' '|' <"$T/out")"
+}
+
+test_autoremove_unreadable_status_exits_1() {
+  OPKG_STATUS_FILE=$T/missing PATH="$RUN_PATH" $SHELL_CMD "$AUTOREMOVE" </dev/null >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc 1
+  expect_contains "message" "cannot read $T/missing" "$(cat "$T/err")"
+  expect_eq "opkg calls" 0 "$(count_calls remove)"
+}
+
+test_autoremove_usage_error_exits_1() {
+  pkg orphan "ok installed" "Auto-Installed: yes"
+  run_autoremove --bogus
+  expect_rc 1
+  expect_contains "usage" "Usage:" "$(cat "$T/err")"
+  run_autoremove -n extra
+  expect_rc 1
+  expect_eq "opkg calls" 0 "$(count_calls remove)"
+  run_autoremove --help
+  expect_rc 0
+  expect_contains "help" "Usage:" "$(cat "$T/out")"
+}
+
+test_autoremove_stops_while_opkg_is_locked() {
+  pkg lib2 "ok installed" "Auto-Installed: yes"
+  pkg lib1 "ok installed" "Auto-Installed: yes"
+  : >"$T/opkg/locked"
+  run_autoremove
+  expect_rc 1
+  expect_eq "opkg remove calls" 1 "$(count_calls remove)"
+  expect_eq "output" "opkg-autoremove: stopped, another opkg run holds the lock" "$(cat "$T/out")"
+}
+
+test_autoremove_configuration_left_counts_as_removed() {
+  pkg lib "ok installed" "Auto-Installed: yes"
+  pkg app "ok installed" "Depends: lib" "Auto-Installed: yes"
+  printf '%s\n' app >"$T/opkg/remove-leaves-config"
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals" "app lib" "$(calls_for remove)"
+  expect_eq "output" "opkg-autoremove: removed app|opkg-autoremove: removed lib|" "$(tr '\n' '|' <"$T/out")"
+}
+
+test_autoremove_own_virtual_name_does_not_keep_a_package() {
+  pkg self "ok installed" "Provides: virt" "Depends: virt" "Auto-Installed: yes"
+  run_autoremove
+  expect_rc 0
+  expect_eq "removals" "self" "$(calls_for remove)"
 }
 
 ###############################################################################

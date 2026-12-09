@@ -1,0 +1,147 @@
+#!/bin/sh
+# opkg-autoremove - remove the packages that nothing needs any more
+#
+# opkg marks a package it installed only because another package needed
+# it with "Auto-Installed: yes". "opkg remove --autoremove NAME" takes
+# along such packages that NAME alone needed, but only one step deep: a
+# package that only those needed stays. This script removes every
+# auto-installed package that no package present depends on
+# (Depends, Pre-Depends) or recommends, and goes on until nothing more
+# can go.
+#
+# Which packages these are comes from one pass over opkg's status file,
+# those nothing needs first and then those only they needed. opkg is
+# called for these packages alone and has the last word: a package it
+# does not remove stays, and so does everything it needs.
+#
+# Packages installed by name ("install user installed"), held and
+# essential packages and packages not completely installed are never
+# removed. Packages that need each other stay as well: opkg removes
+# neither while the other is installed.
+#
+# Usage: opkg-autoremove [-n|--dry-run]
+#   -n, --dry-run   print the packages that would be removed, one per
+#                   line, and change nothing
+#
+# Environment:
+#   OPKG_STATUS_FILE  opkg's status file (default /var/lib/opkg/status)
+#
+# Exit status: 0 when done, also when there was nothing to remove or
+# opkg kept a package; 1 on a usage error, an unreadable status file or
+# when another opkg run holds opkg's lock.
+
+prog=opkg-autoremove
+status=${OPKG_STATUS_FILE:-/var/lib/opkg/status}
+dry_run=0
+
+usage() {
+  echo "Usage: $prog [-n|--dry-run]"
+}
+
+case "$1" in
+  "") ;;
+  -n|--dry-run) dry_run=1 ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 1 ;;
+esac
+[ $# -le 1 ] || { usage >&2; exit 1; }
+
+if [ ! -r "$status" ]; then
+  echo "$prog: cannot read $status" >&2
+  exit 1
+fi
+
+# removable [NAME...] : prints the packages that can go, one per line, in
+# an order in which each can be removed: a package comes only after every
+# package that needs it. The NAMEs given count as kept, together with
+# what they need.
+removable() {
+  awk -v keep=" $* " '
+    function flush() {
+      if (name != "") {
+        n++
+        pkg[n] = name; prov[n] = provides; needs[n] = deps
+        gone[n] = (state == "not-installed" || state == "config-files")
+        cand[n] = (auto && !essential && want == "install" && flag == "ok" &&
+                   state == "installed" && index(keep, " " name " ") == 0)
+      }
+      name = ""; provides = ""; deps = ""; auto = 0; essential = 0
+      want = ""; flag = ""; state = ""
+    }
+    # the package names of a dependency field, without versions
+    function names(s) {
+      sub(/^[^:]*:/, "", s)
+      gsub(/\([^)]*\)/, " ", s)
+      gsub(/[|,]/, " ", s)
+      return s
+    }
+    /^$/                               { flush(); next }
+    /^Package:/                        { name = $2; next }
+    /^Status:/                         { want = $2; flag = $3; state = $4; next }
+    /^Auto-Installed:/                 { auto = ($2 == "yes"); next }
+    /^Essential:/                      { essential = ($2 == "yes"); next }
+    /^Provides:/                       { provides = names($0); next }
+    /^(Depends|Pre-Depends|Recommends):/ { deps = deps " " names($0); next }
+    END {
+      flush()
+      # users[x]: the packages that name x as needed or recommended
+      for (j = 1; j <= n; j++) {
+        if (gone[j]) continue
+        k = split(needs[j], d, " ")
+        for (m = 1; m <= k; m++) users[d[m]] = users[d[m]] " " j
+      }
+      do {
+        found = 0
+        for (i = 1; i <= n; i++) {
+          if (!cand[i] || gone[i]) continue
+          k = split(pkg[i] " " prov[i], own, " ")
+          used = 0
+          for (m = 1; m <= k && !used; m++) {
+            c = split(users[own[m]], u, " ")
+            for (x = 1; x <= c; x++)
+              if (u[x] != i && !gone[u[x]]) { used = 1; break }
+          }
+          if (!used) { gone[i] = 1; print pkg[i]; found = 1 }
+        }
+      } while (found)
+    }' "$status"
+}
+
+# present NAME : NAME has a record in the status file and is not removed
+present() {
+  awk -v p="$1" '
+    /^Package:/ { name = $2 }
+    /^Status:/  { if (name == p && $4 != "not-installed" && $4 != "config-files") found = 1 }
+    END { exit !found }' "$status"
+}
+
+if [ "$dry_run" = 1 ]; then
+  removable
+  exit 0
+fi
+
+kept=""
+while :; do
+  # shellcheck disable=SC2086  # one argument per kept package
+  list=$(removable $kept) || exit 1
+  [ -n "$list" ] || break
+  for p in $list; do
+    # opkg reports a refusal with "Collected errors:", which in the
+    # window of the GUI's package manager reads as a failed removal; the
+    # lines below say what happened instead.
+    out=$(opkg remove "$p" 2>&1)
+    if present "$p"; then
+      case "$out" in
+        *"Could not lock"*)
+          echo "$prog: stopped, another opkg run holds the lock"
+          exit 1 ;;
+      esac
+      echo "$prog: kept $p, opkg did not remove it"
+      kept="$kept $p"
+      # what the kept package needs stays as well: work out the rest anew
+      continue 2
+    fi
+    echo "$prog: removed $p"
+  done
+done
+exit 0

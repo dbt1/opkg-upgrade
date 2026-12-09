@@ -17,6 +17,12 @@
 #                   OTHER to the file $REMOVAL_LIST, as an upgraded image
 #                   content package does
 #   fail-remove     names for which "opkg remove" fails, one per line
+#   $OPKG_STATUS_FILE  if set, "opkg remove" deletes the package's record
+#                   from this status file (it does not check dependents)
+#   remove-leaves-config  names whose record "opkg remove" keeps in
+#                   $OPKG_STATUS_FILE as "Status: deinstall ok config-files"
+#   locked          if present, "opkg remove" fails as while another opkg
+#                   run holds the lock
 #   remove-blocked-by  lines "NAME OTHER": "opkg remove NAME" fails while
 #                   OTHER is installed (OTHER depends on NAME); a removal
 #                   that succeeds drops the name from installed
@@ -120,6 +126,19 @@ case "$cmd" in
         echo " * print_dependents_warning: Package $p is depended upon by packages:"
         echo " * print_dependents_warning: 	$dep"
         rc=1
+      elif [ "$cmd" = remove ] && [ -f "$d/locked" ]; then
+        echo "Collected errors:"
+        echo " * opkg_conf_load: Could not lock /run/opkg.lock: Resource temporarily unavailable."
+        rc=255
+      elif [ "$cmd" = remove ] && [ -n "${OPKG_STATUS_FILE:-}" ] && listed remove-leaves-config "$p"; then
+        awk -v p="$p" '/^Package:/ { this = ($2 == p) } /^$/ { this = 0 }
+                       this && /^Status:/ { $0 = "Status: deinstall ok config-files" } { print }' \
+          "$OPKG_STATUS_FILE" >"$OPKG_STATUS_FILE.new"
+        mv "$OPKG_STATUS_FILE.new" "$OPKG_STATUS_FILE"
+      elif [ "$cmd" = remove ] && [ -n "${OPKG_STATUS_FILE:-}" ]; then
+        awk -v p="$p" '/^Package:/ { skip = ($2 == p) } /^$/ { skip = 0 } !skip' \
+          "$OPKG_STATUS_FILE" >"$OPKG_STATUS_FILE.new"
+        mv "$OPKG_STATUS_FILE.new" "$OPKG_STATUS_FILE"
       elif [ "$cmd" = remove ] && [ -f "$d/installed" ]; then
         grep -Fvx -- "$p" "$d/installed" >"$d/installed.new"
         mv "$d/installed.new" "$d/installed"
