@@ -16,7 +16,17 @@
 #   upgrade-adds-removal  lines "NAME OTHER": "opkg upgrade NAME" appends
 #                   OTHER to the file $REMOVAL_LIST, as an upgraded image
 #                   content package does
-#   fail-remove     names for which "opkg remove" fails, one per line
+#   fail-remove     names whose removal fails while opkg removes them, one
+#                   per line; as in opkg 0.5.0, the names after one of them
+#                   in the same call are not removed
+#   fail-install    names for which "opkg install" fails, one per line;
+#                   an install that succeeds adds the name to installed
+#                   (when that file exists), options are not names
+#   install-unconfigured  names that "opkg install" unpacks but cannot
+#                   configure, as when opkg cannot make its temporary
+#                   directory: they are added to installed (opkg
+#                   list-installed names unpacked packages too), and the
+#                   call exits 1
 #   $OPKG_STATUS_FILE  if set, "opkg remove" deletes the package's record
 #                   from this status file (it does not check dependents)
 #   remove-leaves-config  names whose record "opkg remove" keeps in
@@ -24,14 +34,21 @@
 #   locked          if present, "opkg remove" fails as while another opkg
 #                   run holds the lock
 #   remove-blocked-by  lines "NAME OTHER": "opkg remove NAME" fails while
-#                   OTHER is installed (OTHER depends on NAME); a removal
-#                   that succeeds drops the name from installed
+#                   OTHER is installed (OTHER depends on NAME); as in opkg
+#                   0.5.0, the other names of the call are still removed;
+#                   a removal that succeeds drops the name from installed
 #   fail-update     if present, "opkg update" fails
 #   delay-update    seconds "opkg update" waits before it answers
 #   fail-configure  if present, "opkg configure" fails
 #   fail-configure-once  if present, the next "opkg configure" fails and
 #                   removes this file
+#   fail-configure-after  a number N: every "opkg configure" after the
+#                   first N fails
 #   fail-list-installed  if present, "opkg list-installed" fails
+#   fail-list-installed-after  a number N: every "opkg list-installed"
+#                   after the first N fails
+#   list-installed-extra  text "opkg list-installed" prints after the list,
+#                   such as the indented further lines of a description
 #   fail-list-upgradable if present, "opkg list-upgradable" fails
 # Every invocation is appended to $FAKE_OPKG_DIR/calls as one line.
 # Global options in front of the sub-command (opkg --no-install-recommends
@@ -69,7 +86,9 @@ case "$cmd" in
       echo " * pkg_run_script: postinst failed."
       exit 1
     fi
-    if [ -f "$d/fail-configure" ]; then
+    if [ -f "$d/fail-configure" ] ||
+       { [ -f "$d/fail-configure-after" ] &&
+         [ "$(grep -c '^configure' "$d/calls")" -gt "$(cat "$d/fail-configure-after")" ]; }; then
       echo "Collected errors:"
       echo " * pkg_run_script: postinst failed."
       exit 1
@@ -84,7 +103,9 @@ case "$cmd" in
     [ -f "$d/upgradable" ] && cat "$d/upgradable"
     ;;
   list-installed)
-    if [ -f "$d/fail-list-installed" ]; then
+    if [ -f "$d/fail-list-installed" ] ||
+       { [ -f "$d/fail-list-installed-after" ] &&
+         [ "$(grep -c '^list-installed' "$d/calls")" -gt "$(cat "$d/fail-list-installed-after")" ]; }; then
       echo "opkg_conf_load: Could not lock /run/opkg.lock: Resource temporarily unavailable." >&2
       exit 255
     fi
@@ -93,6 +114,28 @@ case "$cmd" in
         [ -n "$n" ] && printf '%s - 1.0\n' "$n"
       done <"$d/installed"
     fi
+    [ -f "$d/list-installed-extra" ] && cat "$d/list-installed-extra"
+    ;;
+  install)
+    rc=0
+    for p in "$@"; do
+      case "$p" in -*) continue ;; esac
+      if listed fail-install "$p"; then
+        echo "Collected errors:"
+        echo " * install of $p failed."
+        rc=1
+        continue
+      fi
+      if [ -f "$d/installed" ] && ! listed installed "$p"; then
+        printf '%s\n' "$p" >>"$d/installed"
+      fi
+      if listed install-unconfigured "$p"; then
+        echo "Collected errors:"
+        echo " * opkg_prep_intercepts: Failed to make temp dir: No space left on device."
+        rc=1
+      fi
+    done
+    exit $rc
     ;;
   upgrade|remove)
     rc=0
@@ -119,6 +162,7 @@ case "$cmd" in
         echo "Collected errors:"
         echo " * $cmd of $p failed."
         rc=1
+        [ "$cmd" = remove ] && break
       elif [ "$cmd" = remove ] && [ -f "$d/remove-blocked-by" ] &&
            dep=$(awk -v p="$p" '$1 == p { print $2 }' "$d/remove-blocked-by") &&
            [ -n "$dep" ] && listed installed "$dep"; then

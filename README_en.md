@@ -84,6 +84,7 @@ This version specifically addresses the weaknesses that repeatedly lead to failu
 - **Flexible** – interactive or fully automatic
 - **Robust** – detects and handles storage, network, and dependency problems
 - **Clean-up** – `opkg-autoremove` removes dependencies that nothing needs any more
+- **Licence texts** – with `--lic-packages`, the licence packages (`*-lic`) that the installed packages lack are installed, and those of the feed that none of them needs are removed
 
 ---
 
@@ -140,6 +141,7 @@ opkg-upgrade --jsonl
 | `--no-recommends`     |       | Do not install recommended packages |
 | `--priority "<names>"` |      | Upgrade these packages first, in the given order |
 | `--removal-list <FILE>` |     | Remove the installed packages named in FILE |
+| `--lic-packages`      |       | Install the licence packages (`*-lic`) the installed packages lack, remove those of the feed none of them needs (see [Licence packages](#licence-packages)) |
 | `--log-file <FILE>`   |       | Set log file |
 | `--backup-dir <DIR>`  |       | Backup directory |
 | `--min-disk <KB>`     |       | Minimum overlay storage |
@@ -180,31 +182,34 @@ An upgrade run ends with one of three values:
 |--------|---------|
 | `0` | Everything requested was done, or there was nothing to do |
 | `1` | The run could not start or was aborted (lock held, not root, too little space, feed list update failed, list of upgradable packages could not be read, file given with `--removal-list` missing, answer was no) |
-| `2` | The run finished, but at least one package failed to upgrade, to be removed or to be configured |
+| `2` | The run finished, but not everything was done: a package failed to upgrade, to be installed, to be removed or to be configured, or the removal list or the licence packages could not be checked |
 
 `--upgrade-check` keeps its own meaning: `0` if upgrades are available, `1`
 if not. `1` also means that the check itself failed (the list of
 upgradable packages could not be read); the error is then printed on
 standard error.
 
-`--dry-run`, `--list-upgrades` and `--upgrade-check` refresh the package
+`--dry-run`, `--list-upgrades` and `--upgrade-check` refresh the feed
 lists (`opkg update`) unless `--no-opkg-update` is given, and change
 nothing else; they ignore `--fallback` and `--fallback-hosts` with a
-warning. `--dry-run` lists the packages it would upgrade and remove, also
-in the JSON summary (`removed` holds the names that would be removed) and
-as JSONL events with the status `dryrun`.
+warning. `--dry-run` lists the packages it would upgrade, remove and
+(with `--lic-packages`) install, also in the JSON summary (`removed` and
+`installed` hold the names that would be removed and installed) and as
+JSONL events with the status `dryrun`.
 
 Once a real run is confirmed (with `--yes` as soon as the list of upgrades
 is known), it calls `opkg configure`, which finishes packages left
 unconfigured by an interrupted run. A run that is declined or not
 confirmed does not call it, nor do `--dry-run`, `--list-upgrades` and
-`--upgrade-check`. Its output goes to the log only. If it fails, the run
-calls it once more after the upgrades and removals; a second failure
-counts as a failed package (`opkg-configure`, reason `configure_failed`)
-and ends the run with status `2`.
+`--upgrade-check`. The output of `opkg configure` goes to the log only.
+If it fails, or if the call that installs the licence packages fails,
+the run calls it once more after the upgrades, the removals and the
+licence packages; a failure of this second call counts as a failed
+package (`opkg-configure`, reason `configure_failed`) and ends the run
+with status `2`.
 
 The wrapper `system-update` is meant for the plain call. It runs
-`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`
+`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils" --lic-packages`
 and prints one status line (`[OK]`, `[Warn]` for status `2`, `[Error]`
 otherwise), also when arguments are passed through to the upgrader. It
 exits with the upgrader's status.
@@ -254,6 +259,179 @@ another-old-package   # trailing comments are fine
   (failure `removal-list`, reason `unreadable`). A file given with
   `--removal-list` that does not exist ends the run with status `1` before
   anything is changed; the default list may be missing.
+
+---
+
+## Licence packages
+
+With `--lic-packages`, the upgrader installs the licence packages
+(`*-lic`) that the installed packages lack and removes those of the feed
+that none of them needs, after the upgrades and the removal list. A
+licence package holds the licence texts of one recipe (the build
+instructions a group of packages comes from) under
+`/usr/share/licenses/<recipe>/`, so that a box carries the licence texts
+of the software installed on it. `system-update` always passes this
+option, and no argument switches it off.
+
+opkg alone does not keep them in line: it installs a package only when
+it is named, or when an installed package depends on it or recommends
+it, and few packages do that for a licence package. A box kept up to
+date with opkg alone lacks the licence texts of the packages it gains
+and keeps those of the packages it loses.
+
+The step runs in every real run with the option, also when nothing is
+to be upgraded. On a box whose image holds no licence packages, the
+first run installs those of all installed packages that have one in the
+feed. For a test image of 424 packages, these were 217 licence packages
+with 767 files: about 8 MiB unpacked, 1.8 MB to download. The check of
+free space at the start of a run (`--min-disk`) does not count them; a
+licence package that does not fit is not installed, the run ends with
+status `2`, and the next run tries again.
+
+For image builders, the feed has to provide:
+
+- the licence packages: the build creates them only with
+  `LICENSE_CREATE_PACKAGE = "1"` in the distro or local configuration,
+  and they have to be published in the feeds the boxes use;
+- the field `OE:` in each entry of the feed indexes, which OpenEmbedded
+  writes; packages from feeds without it only get `<name>-lic`;
+- an opkg configuration in the image without
+  `option compress_list_files` (see below).
+
+The image feature `lic-pkgs` (in `IMAGE_FEATURES`) puts the licence
+packages into the image itself, so that a freshly flashed box carries
+them from the start; without it, the first run downloads them. The
+image feature and this option are two different things: the option is
+for boxes that are kept up to date with opkg.
+
+### Which licence packages are needed
+
+A licence package is usually called `<recipe>-lic`, for example
+`busybox-lic`. The licence package of a library recipe can be named
+after the library instead; it then lists `<recipe>-lic` under
+`Provides`, for example `libc6-lic` for the recipe `glibc`.
+
+The upgrader learns about the feed from the feed lists: the package
+indexes that `opkg update` stores, one per feed. Each entry names the
+recipe its package was built from in the field `OE:`.
+
+- An installed package needs the licence package `<name>-lic` if the
+  feed lists have a package of that name, else the licence package of
+  its recipe: the package of that recipe that is named `<recipe>-lic`
+  or lists it under `Provides`. The upgrader installs the ones that
+  are missing.
+- Packages whose names contain `-locale-`, end in `-dev`, `-doc`,
+  `-dbg`, `-staticdev` or `-lic`, or start with `locale-base-` or
+  `kernel-module-` need no licence package, neither `<name>-lic` nor
+  that of their recipe.
+- The upgrader removes an installed licence package of a recipe (as
+  above) that no installed package needs any more, for example after
+  the removal list took the last package of its recipe. Any other
+  `*-lic` package stays.
+- It never removes a licence package that an installed package names
+  under `Pre-Depends`, `Depends` or `Recommends` in its entries of the
+  feed lists, by its name or by a name it provides. These fields never
+  make the upgrader install a licence package. opkg itself refuses to
+  remove a package that the installed version of a package names under
+  `Depends` or `Recommends`; it does not record the `Pre-Depends` of
+  installed packages. When the upgrader tries to remove a licence
+  package that only the installed version of a package names there,
+  opkg refuses, and the run ends with status `2`.
+- For an installed package that is missing from the feed lists, the
+  recipe is unknown: it needs only `<name>-lic`. If the licence package
+  of its recipe has another name, that package is removed when the feed
+  lists still have it and no other package needs it.
+- A licence package removed by hand comes back with the next run as
+  long as a package that needs it is installed.
+- When the feed lists hold no licence packages, the step installs and
+  removes nothing; the checks under "Which feed lists are read" still
+  apply.
+
+These are the rules of `lic-pkgs`, applied to the feed lists. One step
+is left out, as the lists do not tell which name a package had before
+the build renamed it: for such a package (for example `libasound2`,
+which the recipe `alsa-lib` builds as `libasound`), `lic-pkgs` tries
+the licence package named after the old name before that of the
+recipe, and that package can belong to another recipe. For the test
+image above, both chose the same 217 licence packages. Unlike
+`lic-pkgs`, the upgrader also removes licence packages.
+
+### Which feed lists are read
+
+The upgrader reads the lists of the feeds that `src` and `src/gz` lines
+name in `/etc/opkg/*.conf`, the files opkg reads; the environment
+variable `OPKG_CONF_DIR` names another directory, and opkg reads it as
+well. The lists lie in the directory that the first `option lists_dir`
+there names (where `opkg update` stores them), else in
+`/var/lib/opkg/lists`. The environment variable `OPKG_LISTS_DIR` sets
+the directory for the upgrader alone; opkg does not read it. With
+`--no-opkg-update`, the lists of the last refresh are used.
+
+- A configured feed without a list is noted in the log. Packages that
+  only this feed has count as missing from the feed lists, and the step
+  removes no licence package; the exit status does not change.
+- When opkg keeps the lists compressed (`option compress_list_files`),
+  the upgrader cannot read them: the step installs and removes nothing,
+  and the run ends with status `2` (failure `lic-packages`, reason
+  `lists_compressed`). As `system-update` always passes the option,
+  every update through it is then reported as failed. Without the
+  option, `opkg update` stores the lists uncompressed.
+- When a list or a configuration file cannot be read, the step installs
+  and removes nothing, and the run ends with status `2` (reason
+  `lists_unreadable` or `conf_unreadable`). opkg reads the same files
+  earlier in the run, so such a fault usually ends the run before, with
+  status `1`.
+
+### Results and failures
+
+All licence packages to install go to one `opkg install` call; each one
+to remove gets an `opkg remove` call of its own. The list of installed
+packages read afterwards decides what was done. That list also names a
+package that opkg unpacked but could not configure, so when the
+`opkg install` call fails, the run calls `opkg configure` once more at
+its end. Such a package counts as installed, as its licence texts are
+in place once opkg has unpacked it; if that second `opkg configure`
+fails, the run ends with status `2` and names the failure
+`opkg-configure`. The log (`--log-file`, by default
+`/tmp/opkg-upgrade.log`) names every licence package installed and
+removed and every failure.
+
+- A licence package that is still missing or still installed ends the
+  run with status `2` (reason `install_failed` or `remove_failed`).
+- When the list of installed packages cannot be read, before or after
+  the changes, the run ends with status `2` (failure `lic-packages`,
+  reason `list_installed_failed`).
+- The JSON summary names the installed licence packages under
+  `installed`, the removed ones under `removed`, and each failure under
+  `failed` with its name (`lic-packages` for the step as a whole) and
+  its reason. `--jsonl` reports them as `install` and `remove` events,
+  and a failure of the whole step as a `lic-packages` event.
+
+Each status `2` above makes the GUI report the update as failed, also
+when all upgrades succeeded; `system-update` prints
+`some packages failed, see <log file>`, and the log names the reason.
+
+Without `--yes`, the run asks before it installs or removes licence
+packages, unless it asked already in this run. That earlier question
+came before the licence packages were known; the step lists them before
+it changes anything (with `--quiet` only in the log). Answering no ends
+the run with status `1`; as the question comes only when nothing was
+asked before, the run has changed no package then. Without a terminal
+to ask on, the run ends with status `1` as well.
+
+`opkg-upgrade --dry-run --lic-packages` lists the licence packages a
+real run would install and remove for the packages installed now; the
+upgrades and the removal list of a real run can change that. Like every
+run with `--dry-run`, it refreshes the feed lists unless
+`--no-opkg-update` is given, and changes nothing else. After a run
+whose licence step succeeded,
+`opkg-upgrade --dry-run --lic-packages --no-opkg-update` lists no
+licence package. `--list-upgrades` and `--upgrade-check` ignore the
+option.
+
+`opkg-autoremove` keeps the licence packages that the upgrader
+installed: they are installed by name (`opkg install <name>`), and
+`opkg-autoremove` never removes such packages (see below).
 
 ---
 
@@ -381,7 +559,8 @@ $ opkg-upgrade --yes --json
   "failed": [],
   "skipped": [],
   "meta": {"version": "2.0.2"},
-  "removed": []
+  "removed": [],
+  "installed": []
 }
 ```
 

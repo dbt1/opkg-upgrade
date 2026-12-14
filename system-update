@@ -1,13 +1,17 @@
 #!/bin/sh
 # system-update: wrapper around opkg-upgrade.sh for the GUI.
 # Changes nothing itself: the upgrader refreshes the feed lists, upgrades
-# the base packages first and applies the removal list, all inside its own
-# lock and free-space checks. This script calls it with -y, with
-# --no-recommends (the images are built without recommended packages), the
-# order and the caller's arguments; it prints the upgrader's output, then
-# (for a status other than 0) the two lines the GUI reads as a failed run,
-# then one status line, and exits with the upgrader's status (0 done,
-# 1 aborted, 2 finished with failed packages).
+# the base packages first, applies the removal list and brings the
+# licence packages in line with the installed packages, all inside its
+# own lock and free-space checks. This script calls it with -y, with
+# --no-recommends (the images are built without recommended packages),
+# the order, with --lic-packages (install the licence packages, *-lic,
+# that the installed packages lack and remove those of the feed none of
+# them needs) and the caller's arguments; it prints the upgrader's
+# output, then (for a status other than 0) two lines with the reason in
+# the form opkg prints its errors, then one status line, and exits with
+# the upgrader's status, which the GUI takes as the result (0 done,
+# 1 aborted, 2 finished, but not everything was done).
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
 UPGRADER="${SCRIPT_DIR}/opkg-upgrade.sh"
@@ -53,7 +57,8 @@ fi
 # line, so that the lines below always start on a line of their own. Its
 # exit status comes back on file descriptor 3; stdin stays the caller's.
 exec 4>&1
-rc=$( { { "$UPGRADER" -y --no-recommends --priority "$PRIORITY" "$@" 3>&- 4>&-
+rc=$( { { "$UPGRADER" -y --no-recommends --priority "$PRIORITY" --lic-packages \
+            "$@" 3>&- 4>&-
           echo $? >&3; } |
         awk '{ print; fflush() }' >&4 3>&-; } 3>&1 )
 exec 4>&-

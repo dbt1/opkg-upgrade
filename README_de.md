@@ -104,6 +104,7 @@ Diese Version adressiert gezielt die Schwächen, die im Originalskript und im op
 - **Flexibel** – interaktiv oder vollautomatisch
 - **Robust** – erkennt und behandelt Speicher-, Netzwerk- und Abhängigkeitsprobleme
 - **Aufräumen** – `opkg-autoremove` entfernt Abhängigkeiten, die nichts mehr braucht
+- **Lizenztexte** – mit `--lic-packages` werden die Lizenzpakete (`*-lic`) installiert, die den installierten Paketen fehlen, und die des Feeds entfernt, die keines davon braucht
 
 ---
 
@@ -160,6 +161,7 @@ opkg-upgrade --jsonl
 | `--no-recommends`     |      | Empfohlene Pakete nicht installieren |
 | `--priority "<Namen>"` |     | Diese Pakete zuerst aktualisieren, in der angegebenen Reihenfolge |
 | `--removal-list <FILE>` |    | Die in FILE genannten installierten Pakete entfernen |
+| `--lic-packages`      |      | Lizenzpakete (`*-lic`) installieren, die den installierten Paketen fehlen, und die des Feeds entfernen, die keines davon braucht (siehe [Lizenzpakete](#lizenzpakete)) |
 | `--log-file <FILE>`   |      | Log-Datei setzen |
 | `--backup-dir <DIR>`  |      | Backup-Verzeichnis |
 | `--min-disk <KB>`     |      | Mindest-Overlay-Speicher |
@@ -203,7 +205,7 @@ Ein Upgrade-Lauf endet mit einem von drei Werten:
 |--------|-----------|
 | `0` | Alles Angeforderte wurde erledigt, oder es gab nichts zu tun |
 | `1` | Der Lauf konnte nicht starten oder wurde abgebrochen (Sperre gehalten, kein root, zu wenig Platz, Aktualisierung der Feed-Listen fehlgeschlagen, Liste der aktualisierbaren Pakete nicht lesbar, mit `--removal-list` angegebene Datei fehlt, Antwort war Nein) |
-| `2` | Der Lauf ist durchgelaufen, aber mindestens ein Paket konnte nicht aktualisiert, entfernt oder konfiguriert werden |
+| `2` | Der Lauf ist durchgelaufen, aber nicht alles wurde erledigt: Ein Paket konnte nicht aktualisiert, installiert, entfernt oder konfiguriert werden, oder die Entfernungsliste oder die Lizenzpakete ließen sich nicht prüfen |
 
 `--upgrade-check` behält seine eigene Bedeutung: `0`, wenn Updates
 verfügbar sind, `1`, wenn nicht. `1` bedeutet auch, dass die Prüfung
@@ -211,24 +213,28 @@ selbst fehlgeschlagen ist (die Liste der aktualisierbaren Pakete war nicht
 lesbar); der Fehler steht dann auf der Standardfehlerausgabe.
 
 `--dry-run`, `--list-upgrades` und `--upgrade-check` aktualisieren die
-Paketlisten (`opkg update`), außer mit `--no-opkg-update`, und ändern
-sonst nichts; `--fallback` und `--fallback-hosts` ignorieren sie mit einer
-Warnung. `--dry-run` nennt die Pakete, die es aktualisieren und entfernen
-würde, auch in der JSON-Zusammenfassung (`removed` enthält die Namen, die
-entfernt würden) und als JSONL-Ereignisse mit dem Status `dryrun`.
+Feed-Listen (`opkg update`), außer mit `--no-opkg-update`, und ändern
+sonst nichts; sie ignorieren `--fallback` und `--fallback-hosts` mit einer
+Warnung. `--dry-run` nennt die Pakete, die es aktualisieren, entfernen
+und (mit `--lic-packages`) installieren würde, auch in der
+JSON-Zusammenfassung (`removed` und `installed` enthalten die Namen, die
+entfernt und installiert würden) und als JSONL-Ereignisse mit dem Status
+`dryrun`.
 
 Sobald ein echter Lauf bestätigt ist (mit `--yes`, sobald die Liste der
 Updates feststeht), ruft er `opkg configure` auf; das schließt Pakete ab,
 die ein unterbrochener Lauf unkonfiguriert hinterlassen hat. Ein
 abgelehnter oder nicht bestätigter Lauf ruft es nicht auf, ebenso wenig
-`--dry-run`, `--list-upgrades` und `--upgrade-check`. Seine Ausgabe geht
-nur ins Log. Schlägt es fehl, ruft der Lauf es nach den Upgrades und
-Entfernungen noch einmal auf; ein zweiter Fehlschlag zählt als
-fehlgeschlagenes Paket (`opkg-configure`, Grund `configure_failed`) und
-beendet den Lauf mit Status `2`.
+`--dry-run`, `--list-upgrades` und `--upgrade-check`. Die Ausgabe von
+`opkg configure` geht nur ins Log. Schlägt es fehl oder scheitert der
+Aufruf, der die Lizenzpakete installiert, ruft der Lauf es nach den
+Upgrades, den Entfernungen und den Lizenzpaketen noch einmal auf;
+scheitert dieser zweite Aufruf, zählt das als fehlgeschlagenes Paket
+(`opkg-configure`, Grund `configure_failed`) und beendet den Lauf mit
+Status `2`.
 
 Der Wrapper `system-update` ist für den einfachen Aufruf gedacht. Er ruft
-`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils"`
+`opkg-upgrade.sh -y --no-recommends --priority "systemd busybox coreutils" --lic-packages`
 auf und gibt eine Statuszeile aus (`[OK]`, `[Warn]` bei Status `2`, sonst
 `[Error]`), auch wenn Argumente an den Upgrader durchgereicht werden. Er
 endet mit dem Status des Upgraders.
@@ -281,6 +287,187 @@ weiteres-altes-paket   # Kommentare am Zeilenende sind erlaubt
   `--removal-list` angegebene Datei, die nicht existiert, beendet den Lauf
   mit Status `1`, bevor etwas geändert wird; die Standardliste darf
   fehlen.
+
+---
+
+## Lizenzpakete
+
+Mit `--lic-packages` installiert der Upgrader nach den Upgrades und der
+Entfernungsliste die Lizenzpakete (`*-lic`), die den installierten
+Paketen fehlen, und entfernt die des Feeds, die keines davon braucht.
+Ein Lizenzpaket enthält die Lizenztexte eines Rezepts (der
+Bauanleitung, aus der eine Gruppe von Paketen entsteht) unter
+`/usr/share/licenses/<Rezept>/`; so trägt eine Box die Lizenztexte der
+Software, die auf ihr installiert ist. `system-update` gibt diese Option
+immer mit, und kein Argument schaltet sie ab.
+
+opkg allein hält sie nicht passend: Es installiert ein Paket nur, wenn
+es genannt wird oder ein installiertes Paket von ihm abhängt oder es
+empfiehlt, und das tun für ein Lizenzpaket nur wenige Pakete. Eine Box,
+die nur mit opkg aktuell gehalten wird, hat die Lizenztexte der Pakete
+nicht, die sie dazubekommt, und behält die der Pakete, die sie verliert.
+
+Der Schritt läuft in jedem echten Lauf mit der Option, auch wenn nichts
+zu aktualisieren ist. Auf einer Box, deren Image keine Lizenzpakete
+enthält, installiert der erste Lauf die aller installierten Pakete, für
+die der Feed eines hat. Bei einem Test-Image mit 424 Paketen waren das
+217 Lizenzpakete mit 767 Dateien: etwa 8 MiB entpackt, 1,8 MB zum
+Herunterladen. Die Prüfung des freien Speichers zu Beginn eines Laufs
+(`--min-disk`) zählt sie nicht mit; ein Lizenzpaket, das nicht mehr
+passt, wird nicht installiert, der Lauf endet mit Status `2`, und der
+nächste Lauf versucht es erneut.
+
+Für Image-Bauer muss der Feed Folgendes liefern:
+
+- die Lizenzpakete: Der Bau erzeugt sie nur mit
+  `LICENSE_CREATE_PACKAGE = "1"` in der Distro- oder lokalen
+  Konfiguration, und sie müssen in den Feeds veröffentlicht sein, die
+  die Boxen nutzen;
+- das Feld `OE:` in jedem Eintrag der Feed-Indizes, das OpenEmbedded
+  schreibt; Pakete aus Feeds ohne dieses Feld bekommen nur `<Name>-lic`;
+- eine opkg-Konfiguration im Image ohne `option compress_list_files`
+  (siehe unten).
+
+Das Image-Feature `lic-pkgs` (in `IMAGE_FEATURES`) bringt die
+Lizenzpakete schon ins Image, sodass eine frisch geflashte Box sie von
+Anfang an hat; ohne es lädt der erste Lauf sie herunter. Image-Feature
+und Option sind zweierlei: Die Option ist für Boxen, die mit opkg
+aktuell gehalten werden.
+
+### Welche Lizenzpakete gebraucht werden
+
+Meist heißt ein Lizenzpaket `<Rezept>-lic`, etwa `busybox-lic`. Das
+Lizenzpaket eines Bibliotheksrezepts kann stattdessen nach der
+Bibliothek heißen; es nennt dann `<Rezept>-lic` unter `Provides`, etwa
+`libc6-lic` zum Rezept `glibc`.
+
+Was der Upgrader über den Feed weiß, steht in den Feed-Listen: den
+Paketindizes, die `opkg update` ablegt, einer je Feed. Jeder Eintrag
+nennt im Feld `OE:` das Rezept, aus dem sein Paket gebaut ist.
+
+- Ein installiertes Paket braucht das Lizenzpaket `<Name>-lic`, wenn
+  die Feed-Listen ein Paket dieses Namens haben, sonst das Lizenzpaket
+  seines Rezepts: das Paket dieses Rezepts, das `<Rezept>-lic` heißt
+  oder es unter `Provides` nennt. Fehlende installiert der Upgrader.
+- Pakete, deren Name `-locale-` enthält, auf `-dev`, `-doc`, `-dbg`,
+  `-staticdev` oder `-lic` endet oder mit `locale-base-` oder
+  `kernel-module-` beginnt, brauchen kein Lizenzpaket, weder
+  `<Name>-lic` noch das ihres Rezepts.
+- Ein installiertes Lizenzpaket eines Rezepts (wie oben), das kein
+  installiertes Paket mehr braucht, entfernt der Upgrader, etwa nachdem
+  die Entfernungsliste das letzte Paket seines Rezepts genommen hat.
+  Jedes andere `*-lic`-Paket bleibt.
+- Nie entfernt er ein Lizenzpaket, das ein installiertes Paket in seinen
+  Einträgen der Feed-Listen unter `Pre-Depends`, `Depends` oder
+  `Recommends` nennt, unter seinem Namen oder einem Namen, den es
+  bereitstellt. Diese Felder lassen den Upgrader nie ein Lizenzpaket
+  installieren. opkg selbst weigert sich, ein Paket zu entfernen, das
+  die installierte Version eines Pakets unter `Depends` oder
+  `Recommends` nennt; die `Pre-Depends` installierter Pakete hält es
+  nicht fest. Will der Upgrader ein Lizenzpaket entfernen, das nur die
+  installierte Version eines Pakets dort nennt, weigert sich opkg, und
+  der Lauf endet mit Status `2`.
+- Bei einem installierten Paket, das in den Feed-Listen fehlt, ist das
+  Rezept unbekannt: Es braucht nur `<Name>-lic`. Heißt das Lizenzpaket
+  seines Rezepts anders, wird es entfernt, wenn die Feed-Listen es noch
+  haben und kein anderes Paket es braucht.
+- Ein von Hand entferntes Lizenzpaket kommt mit dem nächsten Lauf
+  zurück, solange ein Paket installiert ist, das es braucht.
+- Enthalten die Feed-Listen keine Lizenzpakete, installiert und
+  entfernt der Schritt nichts; die Prüfungen unter „Welche Feed-Listen
+  gelesen werden“ gelten trotzdem.
+
+Das sind die Regeln von `lic-pkgs`, angewandt auf die Feed-Listen. Ein
+Schritt fehlt, weil die Listen nicht sagen, wie ein Paket hieß, bevor
+der Bau es umbenannt hat: Bei einem solchen Paket (etwa `libasound2`,
+vom Rezept `alsa-lib` als `libasound` gebaut) versucht `lic-pkgs` das
+Lizenzpaket, das nach dem alten Namen heißt, vor dem des Rezepts, und
+dieses Paket kann zu einem anderen Rezept gehören. Beim Test-Image oben
+wählten beide dieselben 217 Lizenzpakete. Anders als `lic-pkgs` entfernt
+der Upgrader auch Lizenzpakete.
+
+### Welche Feed-Listen gelesen werden
+
+Der Upgrader liest die Listen der Feeds, die `src`- und `src/gz`-Zeilen
+in `/etc/opkg/*.conf` nennen, den Dateien, die opkg liest; die
+Umgebungsvariable `OPKG_CONF_DIR` nennt ein anderes Verzeichnis, und
+opkg liest sie ebenfalls. Die Listen liegen in dem Verzeichnis, das das
+erste `option lists_dir` dort nennt (wo `opkg update` sie ablegt), sonst
+in `/var/lib/opkg/lists`. Die Umgebungsvariable `OPKG_LISTS_DIR` legt
+das Verzeichnis nur für den Upgrader fest; opkg liest sie nicht. Mit
+`--no-opkg-update` gelten die Listen der letzten Aktualisierung.
+
+- Ein konfigurierter Feed ohne Liste wird im Log vermerkt. Pakete, die
+  nur dieser Feed hat, zählen als in den Feed-Listen fehlend, und der
+  Schritt entfernt kein Lizenzpaket; der Exit-Status ändert sich
+  dadurch nicht.
+- Hält opkg die Listen komprimiert (`option compress_list_files`), kann
+  der Upgrader sie nicht lesen: Der Schritt installiert und entfernt
+  nichts, und der Lauf endet mit Status `2` (Fehler `lic-packages`,
+  Grund `lists_compressed`). Da `system-update` die Option immer
+  mitgibt, wird dann jede Aktualisierung darüber als fehlgeschlagen
+  gemeldet. Ohne die Option legt `opkg update` die Listen unkomprimiert
+  ab.
+- Lässt sich eine Liste oder eine Konfigurationsdatei nicht lesen,
+  installiert und entfernt der Schritt nichts, und der Lauf endet mit
+  Status `2` (Grund `lists_unreadable` oder `conf_unreadable`). opkg
+  liest dieselben Dateien früher im Lauf; ein solcher Fehler beendet
+  den Lauf deshalb meist schon vorher, mit Status `1`.
+
+### Ergebnisse und Fehler
+
+Alle zu installierenden Lizenzpakete gehen in einen Aufruf
+`opkg install`; jedes zu entfernende bekommt einen eigenen Aufruf
+`opkg remove`. Was erledigt ist, entscheidet die danach gelesene Liste
+der installierten Pakete. Diese Liste nennt auch ein Paket, das opkg
+entpackt, aber nicht konfigurieren konnte; scheitert der Aufruf
+`opkg install`, ruft der Lauf deshalb an seinem Ende noch einmal
+`opkg configure` auf. Ein solches Paket zählt als installiert, denn
+seine Lizenztexte liegen, sobald opkg es entpackt hat; scheitert dieses
+zweite `opkg configure`, endet der Lauf mit Status `2` und nennt den
+Fehler `opkg-configure`. Das Log (`--log-file`, sonst
+`/tmp/opkg-upgrade.log`) nennt jedes installierte und entfernte
+Lizenzpaket und jeden Fehler.
+
+- Ein Lizenzpaket, das danach noch fehlt oder noch installiert ist,
+  beendet den Lauf mit Status `2` (Grund `install_failed` oder
+  `remove_failed`).
+- Lässt sich die Liste der installierten Pakete vor oder nach den
+  Änderungen nicht lesen, endet der Lauf mit Status `2` (Fehler
+  `lic-packages`, Grund `list_installed_failed`).
+- Die JSON-Zusammenfassung nennt die installierten Lizenzpakete unter
+  `installed`, die entfernten unter `removed` und jeden Fehler unter
+  `failed` mit Namen (`lic-packages` für den Schritt als Ganzes) und
+  Grund. `--jsonl` meldet sie als Ereignisse `install` und `remove`,
+  einen Fehlschlag des ganzen Schritts als Ereignis `lic-packages`.
+
+Jeder Status `2` oben lässt die GUI die Aktualisierung als
+fehlgeschlagen melden, auch wenn alle Upgrades gelungen sind;
+`system-update` gibt `some packages failed, see <Logdatei>` aus, und das
+Log nennt den Grund.
+
+Ohne `--yes` fragt der Lauf, bevor er Lizenzpakete installiert oder
+entfernt, es sei denn, er hat in diesem Lauf schon gefragt. Diese
+frühere Frage kam, bevor die Lizenzpakete feststanden; der Schritt
+nennt sie, bevor er etwas ändert (mit `--quiet` nur im Log). Ein Nein
+beendet den Lauf mit Status `1`; da die Frage nur kommt, wenn vorher
+nichts gefragt wurde, hat der Lauf dann kein Paket geändert. Ohne
+Terminal, auf dem er fragen kann, endet der Lauf ebenfalls mit
+Status `1`.
+
+`opkg-upgrade --dry-run --lic-packages` nennt die Lizenzpakete, die ein
+echter Lauf für die gerade installierten Pakete installieren und
+entfernen würde; die Upgrades und die Entfernungsliste eines echten
+Laufs können das ändern. Wie jeder Lauf mit `--dry-run` aktualisiert es
+die Feed-Listen, außer mit `--no-opkg-update`, und ändert sonst nichts.
+Nach einem Lauf, dessen Lizenzschritt gelungen ist, nennt
+`opkg-upgrade --dry-run --lic-packages --no-opkg-update` kein
+Lizenzpaket. `--list-upgrades` und `--upgrade-check` ignorieren die
+Option.
+
+`opkg-autoremove` lässt die Lizenzpakete stehen, die der Upgrader
+installiert hat: Sie sind mit Namen installiert (`opkg install <Name>`),
+und solche Pakete entfernt `opkg-autoremove` nicht (siehe unten).
 
 ---
 
@@ -411,7 +598,8 @@ $ opkg-upgrade --yes --json
   "failed": [],
   "skipped": [],
   "meta": {"version": "2.0.2"},
-  "removed": []
+  "removed": [],
+  "installed": []
 }
 ```
 

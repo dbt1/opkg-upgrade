@@ -87,6 +87,36 @@ test_script_output_is_not_a_removal
 test_failed_upgrade_records_no_removal
 test_package_to_be_removed_is_not_upgraded
 test_no_recommends_only_on_installing_calls
+test_lic_packages_installed
+test_lic_packages_off_by_default
+test_lic_packages_skip_what_lic_pkgs_skips
+test_lic_package_of_the_own_name_comes_first
+test_orphaned_lic_package_is_removed
+test_unknown_lic_packages_are_kept
+test_lic_packages_without_any_in_the_feed
+test_lic_renamed_licence_package_of_the_recipe
+test_orphaned_renamed_lic_package_is_removed
+test_lic_package_an_installed_package_depends_on_is_kept
+test_lic_dependencies_install_no_licence_package
+test_lic_package_any_relation_names_is_kept
+test_lic_nothing_is_removed_while_a_feed_list_is_missing
+test_lic_lists_of_unconfigured_feeds_are_ignored
+test_lic_feed_stanza_spellings
+test_lic_description_lines_are_not_packages
+test_lic_packages_after_upgrades_and_removal_list
+test_lic_install_failure_exits_2
+test_lic_failed_install_call_configures_again
+test_lic_unconfigured_licence_package_exits_2
+test_lic_removal_goes_on_after_a_failure
+test_lic_removal_refused_by_the_installed_version_exits_2
+test_lic_packages_change_nothing_in_readonly_modes
+test_lic_packages_need_confirmation
+test_lic_lists_dir_from_opkg_conf
+test_lic_compressed_lists_are_refused
+test_lic_unreadable_list_exits_2
+test_lic_list_installed_failure_exits_2
+test_lic_list_installed_failure_after_the_changes_exits_2
+test_malformed_lic_names_are_skipped
 test_wrapper_passes_no_recommends
 test_wrapper_passes_priority
 test_wrapper_passes_arguments
@@ -94,6 +124,7 @@ test_wrapper_status_ok
 test_wrapper_status_partial
 test_wrapper_status_error
 test_wrapper_makes_no_opkg_call_itself
+test_wrapper_installs_lic_packages
 test_wrapper_without_upgrader
 test_wrapper_tells_gui_about_abort
 test_wrapper_tells_gui_about_partial_failure
@@ -133,8 +164,9 @@ setup() {
   HOSTS_FILE=$T/hosts
   OPKG_CONF_DIR=$T/opkg-conf
   OPKG_CONF=$T/opkg.conf
+  OPKG_LISTS_DIR=$T/lists
   export FAKE_OPKG_DIR LOG_FILE LOCK_FILE BACKUP_DIR REMOVAL_LIST
-  export HOSTS_FILE OPKG_CONF_DIR OPKG_CONF
+  export HOSTS_FILE OPKG_CONF_DIR OPKG_CONF OPKG_LISTS_DIR
   FAILED=0
 }
 
@@ -148,8 +180,38 @@ upgradable() {
 installed()    { printf '%s\n' "$@" >>"$T/opkg/installed"; }
 fail_upgrade() { printf '%s\n' "$@" >>"$T/opkg/fail-upgrade"; }
 fail_remove()  { printf '%s\n' "$@" >>"$T/opkg/fail-remove"; }
+fail_install() { printf '%s\n' "$@" >>"$T/opkg/fail-install"; }
 refuse_downgrade() { printf '%s\n' "$@" >>"$T/opkg/downgrade-upgrade"; }
 removal_list() { printf '%s\n' "$@" >>"$REMOVAL_LIST"; }
+
+# list_pkg NAME RECIPE LIST [FIELD...] : the feed list LIST in
+# $OPKG_LISTS_DIR has a stanza for NAME, built from RECIPE, in the field
+# order of an OE feed, with the FIELDs (whole lines such as "Provides: x")
+# after its "OE:" line; its description has an indented line that looks
+# like a field
+list_pkg() {
+  lp_name=$1 lp_recipe=$2 lp_list=$3
+  shift 3
+  mkdir -p "$OPKG_LISTS_DIR"
+  {
+    printf 'Package: %s\nVersion: 1.0-r0\nArchitecture: all\nFilename: %s_1.0-r0_all.ipk\nSource: %s_1.0.bb\nDescription: test package\n OE: not-a-field\nOE: %s\n' \
+      "$lp_name" "$lp_name" "$lp_recipe" "$lp_recipe"
+    for lp_field in "$@"; do printf '%s\n' "$lp_field"; done
+    printf 'License: MIT\n\n'
+  } >>"$OPKG_LISTS_DIR/$lp_list"
+}
+
+# feed_pkg NAME RECIPE [LIST [FIELD...]] : list_pkg into LIST (default
+# base), and opkg's configuration names LIST as a feed
+feed_pkg() {
+  fp_name=$1 fp_recipe=$2 fp_list=${3:-base}
+  shift 2
+  [ $# -gt 0 ] && shift
+  list_pkg "$fp_name" "$fp_recipe" "$fp_list" "$@"
+  mkdir -p "$OPKG_CONF_DIR"
+  grep -Fqx "src/gz $fp_list http://feed.example/$fp_list" "$OPKG_CONF_DIR/feeds.conf" 2>/dev/null ||
+    printf 'src/gz %s http://feed.example/%s\n' "$fp_list" "$fp_list" >>"$OPKG_CONF_DIR/feeds.conf"
+}
 
 # feed_down HOST : an opkg feed at http://HOST/base that answers only once
 # the hosts file has an entry for HOST
@@ -942,8 +1004,8 @@ test_json_summary_has_removed() {
   expect_contains "json" '"transaction":{"id":"' "$j"
   expect_contains "json" '"meta":{"host":"' "$j"
   case "$j" in
-    *'},"removed":["old-a"]}') ;;
-    *) fail "json does not end with the removed key: '$j'" ;;
+    *'},"removed":["old-a"],"installed":[]}') ;;
+    *) fail "json does not end with the removed and installed keys: '$j'" ;;
   esac
   if command -v python3 >/dev/null 2>&1; then
     printf '%s' "$j" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null ||
@@ -1127,6 +1189,461 @@ test_no_recommends_only_on_installing_calls() {
     fail "option on a call that installs nothing: $(calls_lines)"
 }
 
+test_lic_packages_installed() {
+  installed busybox busybox-syslog neutrino
+  feed_pkg busybox busybox
+  feed_pkg busybox-syslog busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg neutrino neutrino
+  feed_pkg neutrino-lic neutrino other
+  feed_pkg unused-lic unused
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic neutrino-lic" "$(calls_for install)"
+  expect_eq "number of install calls" "1" "$(count_calls install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_contains "json" '"installed":["busybox-lic","neutrino-lic"]' "$(json_line)"
+  grep -Fqx '{"event":"install","package":"busybox-lic","status":"ok"}' "$T/out" ||
+    fail "no jsonl ok event for busybox-lic"
+  grep -Fq 'Done: upgraded=0 failed=0 skipped=0 removed=0 installed=2' "$LOG_FILE" ||
+    fail "the Done line does not count the licence packages"
+}
+
+test_lic_packages_off_by_default() {
+  installed busybox old-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_eq "list-installed calls" "0" "$(count_calls list-installed)"
+}
+
+# The packages oe-pkgdata-util glob skips get no licence package.
+test_lic_packages_skip_what_lic_pkgs_skips() {
+  installed foo-dev foo-dbg foo-doc foo-staticdev bar-locale-de locale-base-de kernel-module-x
+  for p in foo-dev foo-dbg foo-doc foo-staticdev; do
+    feed_pkg "$p" foo
+  done
+  feed_pkg foo-lic foo
+  feed_pkg bar-locale-de bar
+  feed_pkg bar-lic bar
+  feed_pkg locale-base-de glibc-locale
+  feed_pkg glibc-locale-lic glibc-locale
+  feed_pkg kernel-module-x linux
+  feed_pkg linux-lic linux
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+}
+
+# As oe-pkgdata-util glob: NAME-lic when the feed has it, otherwise the
+# licence package of NAME's recipe.
+test_lic_package_of_the_own_name_comes_first() {
+  installed libfoo
+  feed_pkg libfoo foo
+  feed_pkg libfoo-lic libfoo
+  feed_pkg foo-lic foo
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "libfoo-lic" "$(calls_for install)"
+}
+
+test_orphaned_lic_package_is_removed() {
+  installed busybox busybox-lic old-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_eq "remove calls" "old-lic" "$(calls_for remove)"
+  expect_contains "json" '"removed":["old-lic"]' "$(json_line)"
+  grep -Fqx '{"event":"remove","package":"old-lic","status":"ok"}' "$T/out" ||
+    fail "no jsonl ok event for old-lic"
+}
+
+# A -lic package the lists do not name as the licence package of a
+# recipe of that name is not the updater's to remove.
+test_unknown_lic_packages_are_kept() {
+  installed local-lic other-lic
+  feed_pkg other-lic something
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_eq "install calls" "" "$(calls_for install)"
+}
+
+# A feed without licence packages: the option changes nothing, also for
+# licence packages an image brought along.
+test_lic_packages_without_any_in_the_feed() {
+  installed busybox neutrino busybox-lic
+  feed_pkg busybox busybox
+  feed_pkg neutrino neutrino
+  run_upgrader -y --lic-packages --json
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_contains "json" '"installed":[]' "$(json_line)"
+}
+
+# Debian renaming gives the licence package of a library recipe the
+# library's name; the renamed package provides RECIPE-lic.
+test_lic_renamed_licence_package_of_the_recipe() {
+  installed libasound2
+  feed_pkg libasound2 alsa-lib
+  feed_pkg libasound-lic alsa-lib base 'Provides: alsa-lib-lic'
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "libasound-lic" "$(calls_for install)"
+}
+
+test_orphaned_renamed_lic_package_is_removed() {
+  installed busybox libasound-lic
+  feed_pkg busybox busybox
+  feed_pkg libasound2 alsa-lib
+  feed_pkg libasound-lic alsa-lib base 'Provides: libasound-license, alsa-lib-lic (= 1.2.6)'
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "remove calls" "libasound-lic" "$(calls_for remove)"
+}
+
+# opkg refuses to remove a package an installed one depends on, also
+# when the dependency names the licence package by what it provides.
+test_lic_package_an_installed_package_depends_on_is_kept() {
+  installed app other-lic libasound-lic
+  feed_pkg app app base 'Depends: other-lic (>= 1.0), alsa-lib-lic'
+  feed_pkg other-lic other
+  feed_pkg libasound-lic alsa-lib base 'Provides: alsa-lib-lic'
+  printf 'other-lic app\nlibasound-lic app\n' >"$T/opkg/remove-blocked-by"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+# A dependency only keeps a licence package; opkg installs what a package
+# depends on together with it, and of alternatives one installed is enough.
+test_lic_dependencies_install_no_licence_package() {
+  installed app x-lic y-lic
+  feed_pkg app app base 'Depends: x-lic | y-lic, z-lic'
+  feed_pkg x-lic x
+  feed_pkg y-lic y
+  feed_pkg z-lic z
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+# opkg refuses to remove a package that an installed package pre-depends
+# on, depends on or recommends, also by a name it provides, in any of the
+# feed's entries of that package.
+test_lic_package_any_relation_names_is_kept() {
+  installed app p-lic qq-lic r-lic
+  feed_pkg app app base 'Pre-Depends: p-lic' 'Depends: q-licence'
+  feed_pkg app app extra 'Recommends: r-lic'
+  feed_pkg p-lic p
+  feed_pkg qq-lic q base 'Provides: q-lic, q-licence'
+  feed_pkg r-lic r
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+# Without the list of a configured feed, a licence package that the
+# packages of that feed need could look unneeded.
+test_lic_nothing_is_removed_while_a_feed_list_is_missing() {
+  installed busybox old-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old
+  printf 'src/gz missing http://feed.example/missing\n' >>"$OPKG_CONF_DIR/feeds.conf"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_log_warning "missing list" "missing"
+}
+
+# opkg reads only the lists of the feeds its configuration directory
+# names. Neither a list left behind by a feed that is gone nor one of a
+# feed named only in $OPKG_CONF (a file opkg 0.5.0 does not read without
+# -f) changes the plan.
+test_lic_lists_of_unconfigured_feeds_are_ignored() {
+  installed busybox old-lic other-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  list_pkg old-lic old gone
+  list_pkg other-lic other extra
+  printf 'src/gz extra http://feed.example/extra\n' >"$OPKG_CONF"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+}
+
+# opkg also reads "Package:NAME" without a blank, and the fields of a
+# stanza in any order; the last stanza of a list needs no blank line.
+test_lic_feed_stanza_spellings() {
+  installed libx
+  mkdir -p "$OPKG_LISTS_DIR" "$OPKG_CONF_DIR"
+  printf 'src/gz base http://feed.example/base\n' >"$OPKG_CONF_DIR/feeds.conf"
+  printf 'OE: x\nPackage:libx\nVersion: 1.0\n\nPackage: x-lic\nOE: x' >"$OPKG_LISTS_DIR/base"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "x-lic" "$(calls_for install)"
+}
+
+# With verbose_status_file, opkg list-installed prints the further lines
+# of a description indented; they name no package, neither when the
+# plan is made nor when the result is read back.
+test_lic_description_lines_are_not_packages() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old
+  printf ' old-lic - 1.0 and\n busybox-lic - 1.0 in a description\n' >"$T/opkg/list-installed-extra"
+  fail_install busybox-lic
+  run_upgrader -y --lic-packages --json
+  expect_rc 2
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_contains "json" '{"name":"busybox-lic","from":"","to":"","reason":"install_failed"}' "$(json_line)"
+}
+
+test_lic_packages_after_upgrades_and_removal_list() {
+  upgradable busybox
+  installed old-app old-lic busybox
+  feed_pkg old-app old
+  feed_pkg old-lic old
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  removal_list old-app
+  : >"$T/opkg/fail-configure-once"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "remove calls" "old-app old-lic" "$(calls_for remove)"
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  [ "$(first_call_line install)" -gt "$(first_call_line upgrade)" ] ||
+    fail "licence packages must come after the upgrades"
+  [ "$(first_call_line install)" -gt "$(first_call_line remove)" ] ||
+    fail "licence packages must come after the removal list"
+  expect_eq "configure calls" "2" "$(count_calls configure)"
+  [ "$(awk '$1 == "configure" { n = NR } END { print n + 0 }' "$T/opkg/calls")" -gt "$(first_call_line install)" ] ||
+    fail "the second opkg configure must come after the licence packages: $(calls_lines)"
+  [ "$(awk '$1 == "configure" { n = NR } END { print n + 0 }' "$T/opkg/calls")" -gt "$(awk '$1 == "remove" { n = NR } END { print n + 0 }' "$T/opkg/calls")" ] ||
+    fail "the second opkg configure must come after the last licence removal: $(calls_lines)"
+}
+
+test_lic_install_failure_exits_2() {
+  installed busybox neutrino
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg neutrino neutrino
+  feed_pkg neutrino-lic neutrino
+  fail_install busybox-lic
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 2
+  j=$(json_line)
+  expect_contains "json" '"installed":["neutrino-lic"]' "$j"
+  expect_contains "json" '{"name":"busybox-lic","from":"","to":"","reason":"install_failed"}' "$j"
+  grep -Fqx '{"event":"install","package":"busybox-lic","status":"fail"}' "$T/out" ||
+    fail "no jsonl fail event for busybox-lic"
+}
+
+test_lic_failed_install_call_configures_again() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  printf '%s\n' busybox-lic >"$T/opkg/install-unconfigured"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  expect_eq "configure calls" "2" "$(count_calls configure)"
+  [ "$(awk '$1 == "configure" { n = NR } END { print n + 0 }' "$T/opkg/calls")" -gt "$(first_call_line install)" ] ||
+    fail "opkg configure must run again after the failed install call: $(calls_lines)"
+  expect_log_warning "install call" "opkg configure runs again"
+}
+
+test_lic_unconfigured_licence_package_exits_2() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  printf '%s\n' busybox-lic >"$T/opkg/install-unconfigured"
+  printf '1\n' >"$T/opkg/fail-configure-after"
+  run_upgrader -y --lic-packages --json
+  expect_rc 2
+  expect_eq "configure calls" "2" "$(count_calls configure)"
+  expect_contains "json" '{"name":"opkg-configure","from":"","to":"","reason":"configure_failed"}' "$(json_line)"
+}
+
+# opkg 0.5.0 stops a removal of several packages at the first one it
+# fails to remove; the licence packages after it are removed all the same.
+test_lic_removal_goes_on_after_a_failure() {
+  installed busybox a-lic b-lic
+  feed_pkg busybox busybox
+  feed_pkg a-lic a
+  feed_pkg b-lic b
+  fail_remove a-lic
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 2
+  j=$(json_line)
+  expect_contains "json" '"removed":["b-lic"]' "$j"
+  expect_contains "json" '{"name":"a-lic","from":"","to":"","reason":"remove_failed"}' "$j"
+  grep -Fqx '{"event":"remove","package":"a-lic","status":"fail"}' "$T/out" ||
+    fail "no jsonl fail event for a-lic"
+}
+
+# Only the installed version of app depends on old-lic; its feed entry
+# does not, so the upgrader tries the removal and opkg refuses it.
+test_lic_removal_refused_by_the_installed_version_exits_2() {
+  installed app old-lic
+  feed_pkg app app
+  feed_pkg old-lic old
+  printf 'old-lic app\n' >"$T/opkg/remove-blocked-by"
+  run_upgrader -y --lic-packages --json
+  expect_rc 2
+  expect_eq "remove calls" "old-lic" "$(calls_for remove)"
+  expect_contains "json" '{"name":"old-lic","from":"","to":"","reason":"remove_failed"}' "$(json_line)"
+}
+
+test_lic_packages_change_nothing_in_readonly_modes() {
+  installed busybox old-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old
+  for cand in none a; do
+    [ "$cand" = a ] && upgradable a
+    for mode in --dry-run --list-upgrades --upgrade-check; do
+      rm -f "$T/opkg/calls"
+      run_upgrader "$mode" --lic-packages
+      want=0
+      [ "$mode" = --upgrade-check ] && [ "$cand" = none ] && want=1
+      expect_rc "$want"
+      expect_no_changing_calls "$mode"
+      [ "$mode" = --dry-run ] && continue
+      expect_eq "list-installed calls ($mode, candidates: $cand)" "0" "$(count_calls list-installed)"
+    done
+  done
+  rm -f "$T/opkg/calls"
+  run_upgrader -y --dry-run --lic-packages --json --jsonl
+  expect_rc 0
+  expect_no_changing_calls "-y --dry-run"
+  grep -Fq 'Would install busybox-lic' "$LOG_FILE" || fail "dry-run does not log the installation of busybox-lic"
+  grep -Fq 'Would remove old-lic' "$LOG_FILE" || fail "dry-run does not log the removal of old-lic"
+  j=$(json_line)
+  expect_contains "json" '"installed":["busybox-lic"]' "$j"
+  expect_contains "json" '"removed":["old-lic"]' "$j"
+  grep -Fqx '{"event":"install","package":"busybox-lic","status":"dryrun"}' "$T/out" ||
+    fail "no jsonl dryrun event for busybox-lic"
+  grep -Fqx '{"event":"remove","package":"old-lic","status":"dryrun"}' "$T/out" ||
+    fail "no jsonl dryrun event for old-lic"
+}
+
+test_lic_packages_need_confirmation() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  run_upgrader --lic-packages
+  expect_rc 1
+  expect_eq "install calls" "" "$(calls_for install)"
+  grep -Fq 'Non-interactive session without --yes' "$LOG_FILE" ||
+    fail "the run did not stop at the confirmation"
+}
+
+# opkg takes the first "option lists_dir" it reads, with or without
+# double quotes around the value.
+test_lic_lists_dir_from_opkg_conf() {
+  installed busybox
+  OPKG_LISTS_DIR=$T/conf-lists
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  unset OPKG_LISTS_DIR
+  mkdir -p "$OPKG_CONF_DIR"
+  printf '#option lists_dir %s\noption lists_dir   "%s"\noption lists_dir %s\n' \
+    "$T/lists" "$T/conf-lists" "$T/lists" >"$OPKG_CONF_DIR/opkg.conf"
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+}
+
+# opkg keeps the lists compressed when its configuration names
+# compress_list_files, whatever value follows. The updater does not read
+# them and says so.
+test_lic_compressed_lists_are_refused() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  printf 'option compress_list_files 0\n' >"$OPKG_CONF_DIR/opkg.conf"
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 2
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_contains "json" '{"name":"lic-packages","from":"","to":"","reason":"lists_compressed"}' "$(json_line)"
+  grep -Fqx '{"event":"lic-packages","package":"lic-packages","status":"fail","reason":"lists_compressed"}' "$T/out" ||
+    fail "no jsonl fail event for the compressed lists"
+}
+
+# A list that cannot be read stops the licence step instead of making a
+# plan from the lists that are left.
+test_lic_unreadable_list_exits_2() {
+  installed busybox old-lic
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  feed_pkg old-lic old other
+  chmod 000 "$OPKG_LISTS_DIR/other"
+  if [ -r "$OPKG_LISTS_DIR/other" ]; then
+    chmod 644 "$OPKG_LISTS_DIR/other"
+    fail "cannot make a feed list unreadable; run the tests as a normal user"
+    return
+  fi
+  run_upgrader -y --lic-packages --json --jsonl
+  chmod 644 "$OPKG_LISTS_DIR/other"
+  expect_rc 2
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_eq "remove calls" "" "$(calls_for remove)"
+  expect_contains "json" '{"name":"lic-packages","from":"","to":"","reason":"lists_unreadable"}' "$(json_line)"
+  grep -Fqx '{"event":"lic-packages","package":"lic-packages","status":"fail","reason":"lists_unreadable"}' "$T/out" ||
+    fail "no jsonl fail event for the unreadable list"
+}
+
+test_lic_list_installed_failure_exits_2() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  : >"$T/opkg/fail-list-installed"
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 2
+  expect_contains "json" '{"name":"lic-packages","from":"","to":"","reason":"list_installed_failed"}' "$(json_line)"
+  expect_eq "install calls" "" "$(calls_for install)"
+  grep -Fqx '{"event":"lic-packages","package":"lic-packages","status":"fail","reason":"list_installed_failed"}' "$T/out" ||
+    fail "no jsonl fail event for the installed list"
+}
+
+test_lic_list_installed_failure_after_the_changes_exits_2() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  echo 1 >"$T/opkg/fail-list-installed-after"
+  run_upgrader -y --lic-packages --json --jsonl
+  expect_rc 2
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
+  expect_contains "json" '{"name":"lic-packages","from":"","to":"","reason":"list_installed_failed"}' "$(json_line)"
+  grep -Fqx '{"event":"lic-packages","package":"lic-packages","status":"fail","reason":"list_installed_failed"}' "$T/out" ||
+    fail "no jsonl fail event for the installed list"
+}
+
+test_malformed_lic_names_are_skipped() {
+  installed weird
+  feed_pkg weird 'we*rd'
+  feed_pkg 'we*rd-lic' 'we*rd'
+  run_upgrader -y --lic-packages
+  expect_rc 0
+  expect_eq "install calls" "" "$(calls_for install)"
+  expect_log_warning "malformed name" 'we*rd-lic'
+}
+
 test_wrapper_passes_no_recommends() {
   d=$(stub_wrapper_dir 0)
   PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" </dev/null >"$T/out" 2>"$T/err"
@@ -1150,7 +1667,7 @@ test_wrapper_passes_arguments() {
   PATH="$RUN_PATH" $SHELL_CMD "$d/system-update" --dry-run --json </dev/null >"$T/out" 2>"$T/err"
   RC=$?
   expect_rc 0
-  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils --dry-run --json" \
+  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils --lic-packages --dry-run --json" \
     "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
   expect_contains "stdout" "stub upgrader output" "$(cat "$T/out")"
 }
@@ -1195,8 +1712,17 @@ test_wrapper_makes_no_opkg_call_itself() {
   RC=$?
   expect_rc 0
   [ -s "$T/opkg/calls" ] && fail "the wrapper called opkg: $(tr '\n' ';' <"$T/opkg/calls")"
-  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils" \
+  expect_eq "arguments of the upgrader" "-y --no-recommends --priority systemd busybox coreutils --lic-packages" \
     "$(tr '\n' ' ' <"$T/stub-args" | sed 's/ $//')"
+}
+
+test_wrapper_installs_lic_packages() {
+  installed busybox
+  feed_pkg busybox busybox
+  feed_pkg busybox-lic busybox
+  run_wrapper
+  expect_rc 0
+  expect_eq "install calls" "busybox-lic" "$(calls_for install)"
 }
 
 test_wrapper_without_upgrader() {

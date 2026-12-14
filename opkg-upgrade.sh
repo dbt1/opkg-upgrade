@@ -17,7 +17,7 @@
 
 VERSION_MAJOR=0
 VERSION_MINOR=4
-VERSION_PATCH=1.20
+VERSION_PATCH=1.21
 SCRIPT_VERSION="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
 SCRIPT_NAME=$(basename "$0")
 
@@ -29,9 +29,12 @@ BACKUP_DIR=${BACKUP_DIR:-/tmp/opkg-backup}
 REMOVAL_LIST=${REMOVAL_LIST:-/usr/share/tuxbox/removed-packages}
 # Written only by a real run with --fallback-hosts
 HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
-# Read to find the feed URLs
+# Read to find the feed URLs; the feeds whose lists --lic-packages reads
+# come from the directory alone, as opkg 0.5.0 reads it without -f
 OPKG_CONF_DIR=${OPKG_CONF_DIR:-/etc/opkg}
 OPKG_CONF=${OPKG_CONF:-/etc/opkg.conf}
+# Feed lists written by "opkg update"; empty: opkg's option lists_dir
+OPKG_LISTS_DIR=${OPKG_LISTS_DIR:-}
 
 # Thresholds (tune for embedded)
 MIN_FREE_SPACE_KB=${MIN_FREE_SPACE_KB:-10240}   # 10 MB
@@ -54,6 +57,7 @@ SKIP_OPKG_UPDATE=0       # skip opkg update at start
 LIST_ONLY=0              # list upgradable and exit
 CHECK_ONLY=0             # silent check, exit 0=updates 1=none
 PRIORITY_PKGS=""         # upgraded first, in this order
+LIC_PACKAGES=0           # keep the licence packages (*-lic) as lic-pkgs does
 REMOVAL_LIST_GIVEN=0     # --removal-list was given: the file must exist
 RM_LIST_UNREADABLE=0     # the unreadable removal list is already recorded
 CONFIRMED=0              # the user already agreed to change the system
@@ -72,6 +76,7 @@ UPGRADED_LIST=""     # newline-separated "name|old|new"
 FAILED_LIST=""       # newline-separated "name|old|new|reason"
 BACKED_UP_LIST=""    # newline-separated "name|backup_path"
 REMOVED_LIST=""      # newline-separated "name"
+INSTALLED_LIST=""    # newline-separated "name"
 RM_WANTED=""         # space-separated names read from REMOVAL_LIST
 OPKG_REMOVED=""      # space-separated names opkg removed during upgrades
 
@@ -211,7 +216,7 @@ append_nl() {
   var="$1"
   line="$2"
   case "$var" in
-    UPGR_LIST|SKIPPED_LIST|UPGRADED_LIST|FAILED_LIST|BACKED_UP_LIST|REMOVED_LIST)
+    UPGR_LIST|SKIPPED_LIST|UPGRADED_LIST|FAILED_LIST|BACKED_UP_LIST|REMOVED_LIST|INSTALLED_LIST)
       # Only variable names reach eval; the value is never parsed as code.
       eval "cur=\${$var}"
       if [ -z "$cur" ]; then
@@ -756,8 +761,9 @@ finish_interrupted() {
   fi
 }
 
-# Second "opkg configure" after the upgrades and removals when the first
-# one failed; a second failure counts as a failed package.
+# Second "opkg configure" of the run, after the upgrades, the removals and
+# the licence packages, when the first one or the call that installed the
+# licence packages failed; a failure counts as a failed package.
 retry_configure() {
   [ "$CONFIGURE_STATE" = failed ] || return 0
   log_info "Configuring left-over packages again (opkg configure)..."
@@ -767,7 +773,7 @@ retry_configure() {
     return 0
   fi
   CONFIGURE_STATE=failed_again
-  log_err "opkg configure failed again (rc=$rc); packages remain unconfigured."
+  log_err "The second opkg configure failed (rc=$rc)."
   append_nl FAILED_LIST "opkg-configure|||configure_failed"
   emit_jsonl event=configure package=opkg-configure status=fail reason=configure_failed
   return 1
@@ -1211,6 +1217,354 @@ process_removals() {
 }
 
 ###############################################################################
+# Licence packages
+###############################################################################
+
+# Installed packages that get no licence package: the names
+# oe-pkgdata-util glob skips when the image feature lic-pkgs adds the
+# licence packages to an image.
+LIC_SKIP='-locale-|^locale-base-|-dev$|-doc$|-dbg$|-staticdev$|^kernel-module-'
+
+# lic_feed_conf : what opkg's configuration says about the feed lists,
+# read as opkg 0.5.0 reads it without -f: the files $OPKG_CONF_DIR/*.conf
+# in order, a value in double quotes without them. Prints "dir PATH" for
+# the first "option lists_dir", "gz" when a line names the option
+# compress_list_files (opkg turns a boolean on whatever value follows),
+# and "src NAME" for each src or src/gz feed, a name given twice once.
+lic_feed_conf() {
+  set --
+  for conf in "$OPKG_CONF_DIR"/*.conf; do
+    [ -f "$conf" ] && set -- "$@" "$conf"
+  done
+  [ $# -eq 0 ] && return 0
+  awk '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      for (i = 1; i <= 3; i++) {
+        t[i] = $i
+        if (t[i] ~ /^".*"$/) t[i] = substr(t[i], 2, length(t[i]) - 2)
+      }
+    }
+    t[1] == "option" && t[2] == "lists_dir" && t[3] != "" && !dir {
+      dir = 1
+      print "dir " t[3]
+    }
+    t[1] == "option" && t[2] == "compress_list_files" && !gz {
+      gz = 1
+      print "gz"
+    }
+    (t[1] == "src" || t[1] == "src/gz") && t[2] != "" && !(t[2] in src) {
+      src[t[2]] = 1
+      print "src " t[2]
+    }
+  ' "$@"
+}
+
+# lic_plan INSTALLED : sets LIC_PLAN to "install NAME" for each licence
+# package the installed packages lack and "remove NAME" for each installed
+# licence package none of them needs, sorted. INSTALLED is the output of
+# "opkg list-installed"; the further lines of a description start with a
+# blank and name no package.
+#
+# A package's licence package follows the rules of the image feature
+# lic-pkgs as far as the feed lists show them: NAME-lic when the lists
+# have that, else the licence package of the recipe in its "OE:" field,
+# which is the package of that recipe named RECIPE-lic or, renamed for a
+# library, providing RECIPE-lic. For a renamed package, lic-pkgs tries
+# the licence package of its original name before that of the recipe;
+# the lists do not tell which name that was. Packages matching LIC_SKIP
+# and packages named *-lic need none.
+#
+# Only the licence package of a recipe in the lists is ever removed. None
+# is removed that an entry of an installed package in the lists names in
+# Pre-Depends, Depends or Recommends, by its name or a name it provides;
+# these fields install nothing. None is removed while the list of a
+# configured feed is missing.
+#
+# The lists are those of the feeds in opkg's configuration, in
+# OPKG_LISTS_DIR if set, else in opkg's lists_dir. Returns 1 with LIC_ERR
+# and LIC_MSG set when opkg keeps them compressed or one cannot be read.
+lic_plan() {
+  lic_installed=$1
+  LIC_PLAN=""
+  LIC_ERR=""
+  if ! lic_conf=$(lic_feed_conf); then
+    LIC_ERR=conf_unreadable
+    LIC_MSG="Reading opkg's configuration in $OPKG_CONF_DIR failed; licence packages not checked."
+    return 1
+  fi
+  lic_dir=$OPKG_LISTS_DIR
+  [ -z "$lic_dir" ] && lic_dir=$(printf '%s\n' "$lic_conf" | sed -n 's/^dir //p')
+  [ -z "$lic_dir" ] && lic_dir=/var/lib/opkg/lists
+  case "$NL$lic_conf$NL" in
+    *"${NL}gz$NL"*)
+      LIC_ERR=lists_compressed
+      LIC_MSG="opkg keeps the feed lists compressed (option compress_list_files); licence packages not checked."
+      return 1
+      ;;
+  esac
+  # An awk operand "name=value" would be an assignment, not a file.
+  case "$lic_dir" in
+    /*) ;;
+    *) lic_dir=./$lic_dir ;;
+  esac
+
+  set --
+  lic_missing=0
+  while IFS= read -r lic_line; do
+    case "$lic_line" in
+      "src "*)
+        lic_list=$lic_dir/${lic_line#src }
+        if [ -f "$lic_list" ]; then
+          set -- "$@" "$lic_list"
+        else
+          log_warn "No list of the feed ${lic_line#src } in $lic_dir: packages that only this feed has count as missing from the feed lists, and the licence step removes no licence package."
+          lic_missing=1
+        fi
+        ;;
+    esac
+  done <<EOF
+$lic_conf
+EOF
+
+  lic_raw=$(printf '%s\n' "$lic_installed" | awk -v skip="$LIC_SKIP" -v keep_all="$lic_missing" '
+    function commit(   own, n, i, pv, x) {
+      if (pkg != "") {
+        avail[pkg] = 1
+        if (dep != "") deps[pkg] = (pkg in deps) ? (deps[pkg] "," dep) : dep
+        if (oe != "") {
+          recipe[pkg] = oe
+          if (pkg ~ /-lic$/) {
+            own = (pkg == (oe "-lic"))
+            n = split(prov, pv, ",")
+            for (i = 1; i <= n; i++) {
+              x = pv[i]
+              sub(/^[[:space:]]+/, "", x)
+              sub(/[[:space:](].*$/, "", x)
+              pv[i] = x
+              if (x == (oe "-lic")) own = 1
+            }
+            if (own) {
+              reclic[oe] = pkg
+              islic[pkg] = 1
+              licfor[pkg] = licfor[pkg] " " pkg
+              for (i = 1; i <= n; i++)
+                if (pv[i] != "") licfor[pv[i]] = licfor[pv[i]] " " pkg
+            }
+          }
+        }
+      }
+      pkg = ""; oe = ""; prov = ""; dep = ""
+    }
+    function value(field,   v) {
+      v = $0
+      sub("^" field ":[[:space:]]*", "", v)
+      sub(/[[:space:]].*$/, "", v)
+      return v
+    }
+    FNR == 1 { commit() }
+    part == "installed" { if ($0 ~ /^[^[:space:]]/) inst[$1] = 1; next }
+    /^Package:/ { if (pkg != "") commit(); pkg = value("Package"); next }
+    /^OE:/ { oe = value("OE"); next }
+    /^Provides:/ { prov = substr($0, 10); next }
+    /^(Pre-Depends|Depends|Recommends):/ {
+      v = $0
+      sub(/^[^:]*:/, "", v)
+      dep = (dep == "") ? v : (dep "," v)
+      next
+    }
+    /^[[:space:]]*$/ { commit(); next }
+    END {
+      for (p in inst) {
+        if (p ~ /-lic$/ || p ~ skip) continue
+        if ((p "-lic") in avail) want[p "-lic"] = 1
+        else if ((p in recipe) && (recipe[p] in reclic))
+          want[reclic[recipe[p]]] = 1
+      }
+      # Every alternative counts, as opkg counts them.
+      for (p in inst) {
+        n = split(deps[p], dv, "[,|]")
+        for (i = 1; i <= n; i++) {
+          d = dv[i]
+          sub(/^[[:space:]]+/, "", d)
+          sub(/[[:space:](].*$/, "", d)
+          if (d in licfor) {
+            m = split(licfor[d], lv, " ")
+            for (j = 1; j <= m; j++) keep[lv[j]] = 1
+          }
+        }
+      }
+      for (l in want)
+        if (!(l in inst)) print "install " l
+      if (!keep_all)
+        for (p in inst)
+          if ((p in islic) && !(p in want) && !(p in keep)) print "remove " p
+    }' "$@" part=installed -)
+  rc=$?
+  if [ $rc -eq 0 ] && [ -n "$lic_raw" ]; then
+    LIC_PLAN=$(printf '%s\n' "$lic_raw" | LC_ALL=C sort)
+    rc=$?
+  fi
+  if [ $rc -ne 0 ]; then
+    LIC_ERR=lists_unreadable
+    LIC_MSG="Reading the feed lists in $lic_dir failed (rc=$rc); licence packages not checked."
+    return 1
+  fi
+  return 0
+}
+
+# lic_fail REASON MESSAGE : records that the licence packages could not be
+# checked
+lic_fail() {
+  log_err "$2"
+  append_nl FAILED_LIST "lic-packages|||$1"
+  emit_jsonl event=lic-packages package=lic-packages status=fail reason="$1"
+}
+
+# process_lic_packages : with --lic-packages, installs the licence
+# packages that the installed packages lack and removes those that none
+# needs, as lic_plan finds them. Runs after the upgrades and the removal
+# list; what opkg did is read back from the installed list.
+process_lic_packages() {
+  [ "$LIC_PACKAGES" -eq 1 ] || return 0
+
+  lic_out=$(opkg list-installed 2>>"$LOG_FILE")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    lic_fail list_installed_failed "opkg list-installed failed (rc=$rc); licence packages not checked."
+    return 1
+  fi
+  if ! lic_plan "$lic_out"; then
+    lic_fail "$LIC_ERR" "$LIC_MSG"
+    return 1
+  fi
+
+  lic_add=""
+  lic_drop=""
+  while read -r lic_act lic_name; do
+    [ -z "$lic_name" ] && continue
+    if ! valid_pkg_name "$lic_name"; then
+      log_warn "Skipping malformed licence package name from the feed lists: $lic_name"
+      continue
+    fi
+    case "$lic_act" in
+      install) lic_add="${lic_add:+$lic_add }$lic_name" ;;
+      remove) lic_drop="${lic_drop:+$lic_drop }$lic_name" ;;
+    esac
+  done <<EOF
+$LIC_PLAN
+EOF
+  [ -z "$lic_add$lic_drop" ] && return 0
+
+  if [ -n "$lic_add" ]; then
+    log_info "Licence packages to install: $lic_add"
+    if [ "$QUIET" -eq 0 ]; then
+      printf '\nTo be installed (licence texts of installed packages):\n'
+      for lic_name in $lic_add; do
+        printf '  - %s\n' "$lic_name"
+      done
+    fi
+  fi
+  if [ -n "$lic_drop" ]; then
+    log_info "Licence packages to remove: $lic_drop"
+    if [ "$QUIET" -eq 0 ]; then
+      printf '\nTo be removed (licence texts no installed package needs):\n'
+      for lic_name in $lic_drop; do
+        printf '  - %s\n' "$lic_name"
+      done
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    for lic_name in $lic_add; do
+      log_info "[dry-run] Would install $lic_name"
+      append_nl INSTALLED_LIST "$lic_name"
+      emit_jsonl event=install package="$lic_name" status=dryrun
+    done
+    for lic_name in $lic_drop; do
+      log_info "[dry-run] Would remove $lic_name"
+      append_nl REMOVED_LIST "$lic_name"
+      emit_jsonl event=remove package="$lic_name" status=dryrun
+    done
+    return 0
+  fi
+
+  confirm_or_exit "Change these licence packages?"
+  finish_interrupted
+
+  # One opkg call installs them all: licence packages depend on nothing,
+  # and opkg goes on after a package it cannot install. An error while
+  # opkg removes one package of a call stops the removal of the rest, so
+  # each is removed on its own. The installed list read afterwards tells
+  # which changes failed.
+  if [ -n "$lic_add" ]; then
+    rec_opt=""
+    [ "$NO_RECOMMENDS" -eq 1 ] && [ "$CONF_NO_RECOMMENDS" -eq 0 ] &&
+      rec_opt="--no-install-recommends"
+    out=$(opkg $rec_opt install $lic_add 2>&1)
+    rc=$?
+    printf '%s\n' "$out" >>"$LOG_FILE"
+    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+    log_dbg "opkg install of the licence packages ended with status $rc"
+    # The installed list also names a package opkg unpacked but could not
+    # configure, so a failed call gets the second opkg configure.
+    if [ $rc -ne 0 ] && [ "$CONFIGURE_STATE" = ok ]; then
+      CONFIGURE_STATE=failed
+      log_warn "opkg install of the licence packages failed (rc=$rc); opkg configure runs again at the end of the run."
+    fi
+  fi
+  for lic_name in $lic_drop; do
+    out=$(opkg remove "$lic_name" 2>&1)
+    rc=$?
+    printf '%s\n' "$out" >>"$LOG_FILE"
+    [ "$QUIET" -eq 0 ] && printf '%s\n' "$out"
+    log_dbg "opkg remove $lic_name ended with status $rc"
+  done
+
+  lic_after=$(opkg list-installed 2>>"$LOG_FILE")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    lic_fail list_installed_failed "opkg list-installed failed (rc=$rc); the licence packages could not be checked."
+    return 1
+  fi
+  # A line of the list starts with "NAME - VERSION"; the further lines of
+  # a description start with a blank.
+  lic_now=$NL$lic_after
+  lic_rc=0
+  for lic_name in $lic_add; do
+    case "$lic_now" in
+      *"$NL$lic_name - "*)
+        log_info "Installed: $lic_name"
+        append_nl INSTALLED_LIST "$lic_name"
+        emit_jsonl event=install package="$lic_name" status=ok
+        ;;
+      *)
+        log_err "FAILED to install: $lic_name"
+        append_nl FAILED_LIST "${lic_name}|||install_failed"
+        emit_jsonl event=install package="$lic_name" status=fail
+        lic_rc=1
+        ;;
+    esac
+  done
+  for lic_name in $lic_drop; do
+    case "$lic_now" in
+      *"$NL$lic_name - "*)
+        log_err "FAILED to remove: $lic_name"
+        append_nl FAILED_LIST "${lic_name}|||remove_failed"
+        emit_jsonl event=remove package="$lic_name" status=fail
+        lic_rc=1
+        ;;
+      *)
+        log_info "Removed: $lic_name"
+        append_nl REMOVED_LIST "$lic_name"
+        emit_jsonl event=remove package="$lic_name" status=ok
+        ;;
+    esac
+  done
+  return $lic_rc
+}
+
+###############################################################################
 # JSON summary
 ###############################################################################
 
@@ -1268,6 +1622,8 @@ print_json_summary() {
 
   printf ',"removed":['
   json_strings "$REMOVED_LIST"
+  printf '],"installed":['
+  json_strings "$INSTALLED_LIST"
   printf ']}\n'
 }
 
@@ -1304,6 +1660,9 @@ Usage: $SCRIPT_NAME [options]
       --priority "P..."   Upgrade these packages first, in this order
       --removal-list F    Remove installed packages named in F
                           (default: $REMOVAL_LIST)
+      --lic-packages      Install the licence packages (*-lic) that the
+                          installed packages lack and remove those none
+                          of them needs, as the feed lists name them
       --log-file F        Use alternate log file (default: $LOG_FILE)
       --backup-dir D      Backup directory (default: $BACKUP_DIR)
       --min-disk KB       Minimum free disk space (default: $MIN_FREE_SPACE_KB)
@@ -1316,8 +1675,9 @@ Exit status of an upgrade run:
   0  everything requested was done, or nothing was to do
   1  the run could not start or was aborted (also when the list of
      upgradable packages could not be read)
-  2  the run finished, but at least one package failed to upgrade, to
-     be removed or to be configured
+  2  the run finished, but not everything was done: a package failed
+     to upgrade, to be installed, to be removed or to be configured, or
+     the removal list or the licence packages could not be checked
 
 Examples:
   $SCRIPT_NAME -u && echo 'upgrades available' || echo 'up-to-date'
@@ -1358,6 +1718,7 @@ parse_args() {
       --no-recommends) NO_RECOMMENDS=1; shift ;;
       --priority) PRIORITY_PKGS="$2"; shift 2 ;;
       --removal-list) REMOVAL_LIST="$2"; REMOVAL_LIST_GIVEN=1; shift 2 ;;
+      --lic-packages) LIC_PACKAGES=1; shift ;;
       --fallback) FALLBACK_NET=1; shift ;;
       --fallback-hosts) FALLBACK_NET=1; FALLBACK_HOSTS=1; shift ;;
       --log-file) LOG_FILE="$2"; shift 2 ;;
@@ -1418,6 +1779,7 @@ main() {
     CONF_NO_RECOMMENDS=1
     log_info "opkg's configuration already says so; the option is not passed again"
   fi
+  [ "$LIC_PACKAGES" -eq 1 ] && log_info "Licence packages follow the installed packages (--lic-packages)"
   # Read-only modes must not write the hosts file.
   if [ "$FALLBACK_NET" -eq 1 ] &&
      { [ "$DRY_RUN" -eq 1 ] || [ "$LIST_ONLY" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; }; then
@@ -1489,25 +1851,29 @@ EOF
   fi
 
   process_removals
+  process_lic_packages
 
-  # A real run with nothing to upgrade or remove still finishes what an
-  # interrupted run left behind, but only when it may change the system.
+  # A real run with nothing to upgrade, remove or install still finishes
+  # what an interrupted run left behind, but only when it may change the
+  # system.
   if [ "$DRY_RUN" -eq 0 ] && { [ "$ASSUME_YES" -eq 1 ] || [ "$CONFIRMED" -eq 1 ]; }; then
     finish_interrupted
   fi
   retry_configure
 
-  if [ "$cand" -eq 0 ] && [ -z "$REMOVED_LIST" ] && [ -z "$FAILED_LIST" ]; then
+  if [ "$cand" -eq 0 ] && [ -z "$REMOVED_LIST" ] && [ -z "$INSTALLED_LIST" ] &&
+     [ -z "$FAILED_LIST" ]; then
     if [ "$JSON_SUMMARY" -eq 1 ]; then print_json_summary; fi
     exit 0
   fi
 
-  ucnt=0; fcnt=0; rcnt=0; skipcnt=0
+  ucnt=0; fcnt=0; rcnt=0; icnt=0; skipcnt=0
   [ -n "$SKIPPED_LIST" ]  && skipcnt=$(printf '%s\n' "$SKIPPED_LIST" | wc -l | awk '{print $1}')
   [ -n "$UPGRADED_LIST" ] && ucnt=$(printf '%s\n' "$UPGRADED_LIST" | wc -l | awk '{print $1}')
   [ -n "$FAILED_LIST" ]   && fcnt=$(printf '%s\n' "$FAILED_LIST"   | wc -l | awk '{print $1}')
   [ -n "$REMOVED_LIST" ]  && rcnt=$(printf '%s\n' "$REMOVED_LIST"  | wc -l | awk '{print $1}')
-  log_info "Done: upgraded=$ucnt failed=$fcnt skipped=$skipcnt removed=$rcnt"
+  [ -n "$INSTALLED_LIST" ] && icnt=$(printf '%s\n' "$INSTALLED_LIST" | wc -l | awk '{print $1}')
+  log_info "Done: upgraded=$ucnt failed=$fcnt skipped=$skipcnt removed=$rcnt installed=$icnt"
 
   changed=$(opkg list-changed-conffiles 2>/dev/null)
   if [ -n "$changed" ]; then
