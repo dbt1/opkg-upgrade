@@ -110,36 +110,49 @@ Diese Version adressiert gezielt die Schwächen, die im Originalskript und im op
 
 ## Installation
 
-```bash
-# Skript installieren
-install -m 755 opkg-upgrade.sh /usr/sbin/opkg-upgrade
+In Tuxbox-Images installiert das opkg-Paket die drei Skripte dieses
+Repositorys nach `/usr/bin`: `opkg-upgrade.sh`, `system-update` und
+`opkg-autoremove`. Von Hand ist dort nichts zu installieren.
 
-# Symlink erstellen (optional)
-ln -sf /usr/sbin/opkg-upgrade /usr/sbin/opkg-upgrade.sh
+Auf einem anderen opkg-System installiert man sie ebenso, als root, aus
+einem Checkout dieses Repositorys:
+
+```bash
+# Der Upgrader
+install -m 755 opkg-upgrade.sh /usr/bin/opkg-upgrade.sh
+
+# Der Aufrufer für den einfachen Aufruf (optional); er sucht
+# opkg-upgrade.sh neben sich, dann im PATH
+install -m 755 system-update /usr/bin/system-update
 
 # Nicht mehr benötigte Pakete entfernen (optional; die GUI sucht es hier)
 install -m 755 opkg-autoremove /usr/bin/opkg-autoremove
 ```
 
+`opkg-upgrade.sh --version` gibt danach Namen und Version aus, zum
+Beispiel `opkg-upgrade.sh v0.4.1.21`.
+
 ---
 
 ## Schnellstart
 
+Als root ausführen:
+
 ```bash
 # Interaktive Aktualisierung
-opkg-upgrade
+opkg-upgrade.sh
 
 # Automatisch ohne Nachfragen
-opkg-upgrade --yes
+opkg-upgrade.sh --yes
 
 # Nur prüfen
-opkg-upgrade --dry-run
+opkg-upgrade.sh --dry-run
 
 # JSON-Ausgabe
-opkg-upgrade --yes --json
+opkg-upgrade.sh --yes --json
 
 # Live-Events als JSONL
-opkg-upgrade --jsonl
+opkg-upgrade.sh --jsonl
 ```
 
 ---
@@ -455,13 +468,13 @@ nichts gefragt wurde, hat der Lauf dann kein Paket geändert. Ohne
 Terminal, auf dem er fragen kann, endet der Lauf ebenfalls mit
 Status `1`.
 
-`opkg-upgrade --dry-run --lic-packages` nennt die Lizenzpakete, die ein
-echter Lauf für die gerade installierten Pakete installieren und
+`opkg-upgrade.sh --dry-run --lic-packages` nennt die Lizenzpakete, die
+ein echter Lauf für die gerade installierten Pakete installieren und
 entfernen würde; die Upgrades und die Entfernungsliste eines echten
 Laufs können das ändern. Wie jeder Lauf mit `--dry-run` aktualisiert es
 die Feed-Listen, außer mit `--no-opkg-update`, und ändert sonst nichts.
 Nach einem Lauf, dessen Lizenzschritt gelungen ist, nennt
-`opkg-upgrade --dry-run --lic-packages --no-opkg-update` kein
+`opkg-upgrade.sh --dry-run --lic-packages --no-opkg-update` kein
 Lizenzpaket. `--list-upgrades` und `--upgrade-check` ignorieren die
 Option.
 
@@ -580,7 +593,7 @@ root und schreiben nur in ein temporäres Verzeichnis.
 
 **Normale Aktualisierung**
 ```bash
-$ opkg-upgrade --yes
+$ opkg-upgrade.sh --yes
 Updating package list...
 Found 3 upgradeable packages:
 - curl: 7.74.0 -> 7.75.0
@@ -590,7 +603,7 @@ Summary: 3 upgraded, 0 failed, 0 skipped
 
 **JSON-Ausgabe**
 ```bash
-$ opkg-upgrade --yes --json
+$ opkg-upgrade.sh --yes --json
 {
   "upgraded": [
     {"name": "curl", "from": "7.74.0", "to": "7.75.0"}
@@ -605,7 +618,7 @@ $ opkg-upgrade --yes --json
 
 **Live-Events**
 ```bash
-$ opkg-upgrade --jsonl
+$ opkg-upgrade.sh --jsonl
 {"event":"start","package":"curl","old":"7.74.0","new":"7.75.0"}
 {"event":"finish","package":"curl","status":"ok"}
 ```

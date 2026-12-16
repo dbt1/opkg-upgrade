@@ -90,36 +90,49 @@ This version specifically addresses the weaknesses that repeatedly lead to failu
 
 ## Installation
 
-```bash
-# Install script
-install -m 755 opkg-upgrade.sh /usr/sbin/opkg-upgrade
+In Tuxbox images, the opkg package installs the three scripts of this
+repository in `/usr/bin`: `opkg-upgrade.sh`, `system-update` and
+`opkg-autoremove`. There is nothing to install by hand.
 
-# Create symlink (optional)
-ln -sf /usr/sbin/opkg-upgrade /usr/sbin/opkg-upgrade.sh
+On another opkg system, install them the same way, as root, from a
+checkout of this repository:
+
+```bash
+# The upgrader
+install -m 755 opkg-upgrade.sh /usr/bin/opkg-upgrade.sh
+
+# The wrapper for the plain call (optional); it looks for
+# opkg-upgrade.sh next to itself, then in PATH
+install -m 755 system-update /usr/bin/system-update
 
 # Remove packages nothing needs (optional; the GUI looks for it here)
 install -m 755 opkg-autoremove /usr/bin/opkg-autoremove
 ```
 
+`opkg-upgrade.sh --version` then prints the name and version, for
+example `opkg-upgrade.sh v0.4.1.21`.
+
 ---
 
 ## Quick Start
 
+Run these as root:
+
 ```bash
 # Interactive update
-opkg-upgrade
+opkg-upgrade.sh
 
 # Automatic without prompts
-opkg-upgrade --yes
+opkg-upgrade.sh --yes
 
 # Check only
-opkg-upgrade --dry-run
+opkg-upgrade.sh --dry-run
 
 # JSON output
-opkg-upgrade --yes --json
+opkg-upgrade.sh --yes --json
 
 # Live events as JSONL
-opkg-upgrade --jsonl
+opkg-upgrade.sh --jsonl
 ```
 
 ---
@@ -419,13 +432,13 @@ the run with status `1`; as the question comes only when nothing was
 asked before, the run has changed no package then. Without a terminal
 to ask on, the run ends with status `1` as well.
 
-`opkg-upgrade --dry-run --lic-packages` lists the licence packages a
+`opkg-upgrade.sh --dry-run --lic-packages` lists the licence packages a
 real run would install and remove for the packages installed now; the
 upgrades and the removal list of a real run can change that. Like every
 run with `--dry-run`, it refreshes the feed lists unless
 `--no-opkg-update` is given, and changes nothing else. After a run
 whose licence step succeeded,
-`opkg-upgrade --dry-run --lic-packages --no-opkg-update` lists no
+`opkg-upgrade.sh --dry-run --lic-packages --no-opkg-update` lists no
 licence package. `--list-upgrades` and `--upgrade-check` ignore the
 option.
 
@@ -541,7 +554,7 @@ only to a temporary directory.
 
 **Normal update**
 ```bash
-$ opkg-upgrade --yes
+$ opkg-upgrade.sh --yes
 Updating package list...
 Found 3 upgradeable packages:
 - curl: 7.74.0 -> 7.75.0
@@ -551,7 +564,7 @@ Summary: 3 upgraded, 0 failed, 0 skipped
 
 **JSON output**
 ```bash
-$ opkg-upgrade --yes --json
+$ opkg-upgrade.sh --yes --json
 {
   "upgraded": [
     {"name": "curl", "from": "7.74.0", "to": "7.75.0"}
@@ -566,7 +579,7 @@ $ opkg-upgrade --yes --json
 
 **Live events**
 ```bash
-$ opkg-upgrade --jsonl
+$ opkg-upgrade.sh --jsonl
 {"event":"start","package":"curl","old":"7.74.0","new":"7.75.0"}
 {"event":"finish","package":"curl","status":"ok"}
 ```
