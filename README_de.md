@@ -42,11 +42,11 @@ Offizielle OpenWrt-Dokumentation bezeichnet `opkg upgrade` als „stark abgerate
 | Interaktivität       | Eingabe via stdin, teils fehlerhaft | **TTY-Check** + `--yes` für non-interactive           | blockiert nicht in CI/Daemon                |
 | Ressourcen-Checks    | –                                   | **Platz/RAM-Check** vor Start                         | sauberes Abbrechen statt Crash              |
 | Netzwerkprüfung      | –                                   | **Reachability-Check** (Ping, Host)                   | verhindert sinnlose Läufe                   |
-| Post-Run Hinweise    | –                                   | **`opkg list-changed-conffiles`** im Log              | zeigt Merge-Bedarf                          |
+| Post-Run Hinweise    | –                                   | **`opkg list-changed-conffiles`** nach dem Lauf       | Warnung im Log, Dateien auf der Konsole     |
 | Logging              | farbige/ausführliche Ausgabe        | **log-freundlich, neutral**, RAM-Log (`/tmp`)         | gut für Parser                              |
 | Mail/Report          | integriert                          | **(entfernt)**, optional via Hook/GUI **geplant**     | reduziert Abhängigkeiten                    |
 | Hooks/Blacklists     | –                                   | **geplant**                                           | für feingranulare Policies                  |
-| Doku                 | README (engl.)                      | **README (de/en)** + Beispiele + TOC                  | inkl. mehrere Risiko-Hinweise               |
+| Doku                 | README (engl.)                      | **README (de/en)** + Beispiele                        | inkl. mehrere Risiko-Hinweise               |
 
 
 ---
@@ -161,13 +161,17 @@ opkg-upgrade.sh --jsonl
 
 | Option                | Kurz | Beschreibung |
 |-----------------------|------|--------------|
+| `--version`           | `-V` | Version anzeigen und beenden |
 | `--yes`               | `-y` | Nicht-interaktiv |
 | `--dry-run`           | `-n` | Nur anzeigen |
+| `--upgrade-check`     | `-u` | Mit `0` enden, wenn Updates vorliegen, sonst mit `1` (siehe [Exit-Status](#exit-status)) |
+| `--list-upgrades`     | `-l` | Aktualisierbare Pakete auflisten und beenden |
 | `--quiet`             | `-q` | Keine Konsolenausgabe |
 | `--debug`             | `-d` | Debug-Ausgaben |
 | `--json`              | `-j` | JSON-Gesamtausgabe |
 | `--jsonl`             |      | Live-JSON-Events |
 | `--no-backup`         |      | Keine Backups |
+| `--no-opkg-update`    |      | Die Feed-Listen vorher nicht aktualisieren (`opkg update`) |
 | `--keep-backups`      |      | Backups behalten |
 | `--allow-downgrades`  |      | Downgrades erlauben |
 | `--allow-kmods`       |      | Kernel/kmod-Updates |
@@ -179,6 +183,20 @@ opkg-upgrade.sh --jsonl
 | `--backup-dir <DIR>`  |      | Backup-Verzeichnis |
 | `--min-disk <KB>`     |      | Mindest-Overlay-Speicher |
 | `--min-mem <KB>`      |      | Mindest-RAM |
+| `--fallback`          |      | Adresse eines Feeds nachschlagen, der nicht antwortet (siehe unten) |
+| `--fallback-hosts`    |      | Wie `--fallback`, und diese Adresse in `/etc/hosts` eintragen |
+| `--help`              | `-h` | Hilfe anzeigen und beenden |
+
+Bevor er etwas ändert, fragt ein Lauf jeden Feed an, den eine `src`-
+oder `src/gz`-Zeile in `/etc/opkg/*.conf` mit einer `http`- oder
+`https`-Adresse nennt. Antwortet einer nicht, endet der Lauf mit
+Status `1`. Mit `--fallback` schlägt er vorher die Adresse des
+Feed-Rechners nach (`getent`, sonst `ping`), fragt den Feed unter
+dieser Adresse an und schreibt den `/etc/hosts`-Eintrag, der helfen
+würde, ins Log; der Lauf endet trotzdem. `--fallback-hosts` trägt
+diesen Eintrag in `/etc/hosts` ein, sichert die Datei vorher als
+`/etc/hosts.opkg-upgrade.bak` und macht weiter, wenn dann jeder Feed
+antwortet.
 
 Kernel- und kmod-Pakete (`kernel`, `kernel-*`, `kmod-*`) werden
 übersprungen, solange `--allow-kmods` nicht angegeben ist.

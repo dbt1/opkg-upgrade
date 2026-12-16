@@ -29,6 +29,24 @@ Official OpenWrt documentation describes `opkg upgrade` as "strongly discouraged
 - **Error-resistant** – enhanced handling of dependency and memory errors
 - **Optional** – downgrades and kernel updates can be enabled
 
+| Topic                | Original (tavinus/opkg-upgrade)   | This fork (opkg-upgrade)                            | Notes                                    |
+| -------------------- | --------------------------------- | --------------------------------------------------- | ---------------------------------------- |
+| Shell compatibility  | some bashisms, not strictly POSIX | **100% POSIX/BusyBox compatible** (ash)             | runs on receivers/routers without Bash   |
+| JSON/JSONL output    | –                                 | **yes** (`--json`, `--jsonl`)                       | for GUIs and automation                  |
+| Config backups       | occasional / manual               | **automatic, per package** (`/etc/*`)               | tar without `-T` (BusyBox-friendly)      |
+| Rollback             | –                                 | **configs can be restored**                         | transaction ID, backups can be kept      |
+| Kernel/kmod handling | may upgrade them                  | **default: skip** (enable with `--allow-kmods`)     | protects against boot problems           |
+| Downgrades           | inconsistent                      | **default: prevented**, option `--allow-downgrades` | catches “Not downgrading …” when parsing |
+| Dependency conflicts | parsing partly error-prone        | **robust parsing** (“Not selecting …”) + JSON/JSONL | no fake packages from warning lines      |
+| Interactivity        | input via stdin, partly faulty    | **TTY check** + `--yes` for non-interactive use     | does not block in CI/daemons             |
+| Resource checks      | –                                 | **space/RAM check** before the start                | clean abort instead of a crash           |
+| Network check        | –                                 | **reachability check** (ping, host)                 | prevents pointless runs                  |
+| Post-run hints       | –                                 | **`opkg list-changed-conffiles`** after the run     | warning in the log, files on the console |
+| Logging              | coloured, verbose output          | **log-friendly, neutral**, RAM log (`/tmp`)         | easy to parse                            |
+| Mail/report          | built in                          | **(removed)**, optionally via hook/GUI **planned**  | fewer dependencies                       |
+| Hooks/blacklists     | –                                 | **planned**                                         | for fine-grained policies                |
+| Documentation        | README (English)                  | **README (de/en)** + examples                       | with several risk notes                  |
+
 ---
 
 ## Critical Problem Areas in Embedded Environments
@@ -141,13 +159,17 @@ opkg-upgrade.sh --jsonl
 
 | Option                | Short | Description |
 |-----------------------|-------|-------------|
+| `--version`           | `-V`  | Show the version and exit |
 | `--yes`               | `-y`  | Non-interactive |
 | `--dry-run`           | `-n`  | Display only |
+| `--upgrade-check`     | `-u`  | Exit with `0` if upgrades are available, else `1` (see [Exit status](#exit-status)) |
+| `--list-upgrades`     | `-l`  | List the upgradable packages and exit |
 | `--quiet`             | `-q`  | No console output |
 | `--debug`             | `-d`  | Debug output |
 | `--json`              | `-j`  | JSON total output |
 | `--jsonl`             |       | Live JSON events |
 | `--no-backup`         |       | No backups |
+| `--no-opkg-update`    |       | Do not refresh the feed lists (`opkg update`) first |
 | `--keep-backups`      |       | Keep backups |
 | `--allow-downgrades`  |       | Allow downgrades |
 | `--allow-kmods`       |       | Kernel/kmod updates |
@@ -159,6 +181,19 @@ opkg-upgrade.sh --jsonl
 | `--backup-dir <DIR>`  |       | Backup directory |
 | `--min-disk <KB>`     |       | Minimum overlay storage |
 | `--min-mem <KB>`      |       | Minimum RAM |
+| `--fallback`          |       | Look up the address of a feed that does not answer (see below) |
+| `--fallback-hosts`    |       | Like `--fallback`, and write that address to `/etc/hosts` |
+| `--help`              | `-h`  | Show the help and exit |
+
+Before it changes anything, a run asks every feed that a `src` or
+`src/gz` line in `/etc/opkg/*.conf` names by an `http` or `https`
+address. If one does not answer, the run ends with status `1`. With
+`--fallback`, it first looks up the address of the feed's host
+(`getent`, else `ping`), asks the feed at that address and writes the
+`/etc/hosts` entry that would help into the log; the run still ends.
+`--fallback-hosts` adds that entry to `/etc/hosts`, after saving the
+file as `/etc/hosts.opkg-upgrade.bak`, and goes on when every feed
+answers then.
 
 Kernel and kmod packages (`kernel`, `kernel-*`, `kmod-*`) are skipped
 unless `--allow-kmods` is given.
