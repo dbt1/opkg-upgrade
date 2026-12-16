@@ -1145,7 +1145,9 @@ process_removals() {
     append_nl FAILED_LIST "${REMOVAL_LIST}|||list_installed_failed"
     return 1
   fi
-  rm_installed=$(printf '%s\n' "$rm_out" | awk '{print $1}')
+  # A line of the list starts with "NAME - VERSION"; the further lines of
+  # a description start with a blank and name no package.
+  rm_installed=$(printf '%s\n' "$rm_out" | awk '/^[^[:space:]]/ {print $1}')
 
   rm_todo=""
   for rm_name in $rm_wanted; do
