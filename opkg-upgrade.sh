@@ -29,10 +29,9 @@ BACKUP_DIR=${BACKUP_DIR:-/tmp/opkg-backup}
 REMOVAL_LIST=${REMOVAL_LIST:-/usr/share/tuxbox/removed-packages}
 # Written only by a real run with --fallback-hosts
 HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
-# Read to find the feed URLs; the feeds whose lists --lic-packages reads
-# come from the directory alone, as opkg 0.5.0 reads it without -f
+# opkg's configuration: opkg 0.5.0 reads the *.conf files in this
+# directory and, without -f, no other file
 OPKG_CONF_DIR=${OPKG_CONF_DIR:-/etc/opkg}
-OPKG_CONF=${OPKG_CONF:-/etc/opkg.conf}
 # Feed lists written by "opkg update"; empty: opkg's option lists_dir
 OPKG_LISTS_DIR=${OPKG_LISTS_DIR:-}
 
@@ -508,7 +507,7 @@ check_network() {
 # whatever value follows, and prints "Duplicate boolean option" on every
 # call whose command line names it again.
 opkg_conf_sets_no_recommends() {
-  for conf in "$OPKG_CONF_DIR"/*.conf "$OPKG_CONF"; do
+  for conf in "$OPKG_CONF_DIR"/*.conf; do
     [ -f "$conf" ] || continue
     awk '
       /^[[:space:]]*#/ { next }
@@ -527,7 +526,6 @@ opkg_conf_sets_no_recommends() {
 list_feed_urls() {
   files=""
   [ -d "$OPKG_CONF_DIR" ] && files="$files $OPKG_CONF_DIR/*.conf"
-  [ -f "$OPKG_CONF" ] && files="$files $OPKG_CONF"
   [ -z "$files" ] && return 0
   # shellcheck disable=SC2086
   awk '

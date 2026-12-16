@@ -78,7 +78,7 @@ test_no_recommends_flag
 test_recommends_default_unchanged
 test_no_recommends_on_forced_downgrade
 test_no_recommends_left_to_opkg_conf_dir
-test_no_recommends_left_to_opkg_conf_file
+test_no_recommends_ignores_a_file_opkg_does_not_read
 test_no_recommends_ignores_a_commented_option
 test_downgrade_retry_after_status_0
 test_refused_downgrade_is_skipped
@@ -163,6 +163,7 @@ setup() {
   REMOVAL_LIST=$T/removed-packages
   HOSTS_FILE=$T/hosts
   OPKG_CONF_DIR=$T/opkg-conf
+  # Where /etc/opkg.conf would lie; the upgrader must not read it.
   OPKG_CONF=$T/opkg.conf
   OPKG_LISTS_DIR=$T/lists
   export FAKE_OPKG_DIR LOG_FILE LOCK_FILE BACKUP_DIR REMOVAL_LIST
@@ -1073,13 +1074,15 @@ test_no_recommends_left_to_opkg_conf_dir() {
   expect_eq "note in the log" "1" "$(grep -Fc "opkg's configuration" "$LOG_FILE")"
 }
 
-test_no_recommends_left_to_opkg_conf_file() {
+# opkg 0.5.0 reads only the files in its configuration directory unless
+# -f names another; an option in $OPKG_CONF, where /etc/opkg.conf would
+# lie, sets nothing.
+test_no_recommends_ignores_a_file_opkg_does_not_read() {
   printf '  option   no_install_recommends\n' >"$OPKG_CONF"
   upgradable a
   run_upgrader -y --no-recommends
   expect_rc 0
-  grep -q -- '--no-install-recommends' "$T/opkg/calls" && fail "option although the configuration sets it: $(calls_lines)"
-  expect_contains "calls" ";upgrade a;" ";$(calls_lines)"
+  expect_contains "calls" ";--no-install-recommends upgrade a;" ";$(calls_lines)"
 }
 
 test_no_recommends_ignores_a_commented_option() {
