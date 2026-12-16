@@ -44,6 +44,7 @@ test_removal_list
 test_removal_failure_exits_2
 test_removal_list_is_sanitised
 test_removal_list_comment_and_duplicate
+test_removal_list_ignores_description_lines
 test_removal_order_does_not_matter
 test_unreadable_removal_list_exits_2
 test_removal_list_from_the_upgrades_is_applied
@@ -541,6 +542,17 @@ test_removal_list_comment_and_duplicate() {
   run_upgrader -y
   expect_rc 0
   expect_eq "remove calls" "old-a old-b" "$(calls_for remove)"
+}
+
+# With verbose_status_file, opkg list-installed prints the further lines
+# of a description indented; their first word is no installed package.
+test_removal_list_ignores_description_lines() {
+  installed old-a
+  printf ' old-b - 1.0 in a description\n' >"$T/opkg/list-installed-extra"
+  removal_list old-a old-b
+  run_upgrader -y
+  expect_rc 0
+  expect_eq "remove calls" "old-a" "$(calls_for remove)"
 }
 
 test_removal_order_does_not_matter() {
