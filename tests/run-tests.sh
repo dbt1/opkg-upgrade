@@ -80,6 +80,7 @@ test_recommends_default_unchanged
 test_no_recommends_on_forced_downgrade
 test_no_recommends_left_to_opkg_conf_dir
 test_no_recommends_ignores_a_file_opkg_does_not_read
+test_feed_check_ignores_a_file_opkg_does_not_read
 test_no_recommends_ignores_a_commented_option
 test_downgrade_retry_after_status_0
 test_refused_downgrade_is_skipped
@@ -1095,6 +1096,16 @@ test_no_recommends_ignores_a_file_opkg_does_not_read() {
   run_upgrader -y --no-recommends
   expect_rc 0
   expect_contains "calls" ";--no-install-recommends upgrade a;" ";$(calls_lines)"
+}
+
+test_feed_check_ignores_a_file_opkg_does_not_read() {
+  mkdir -p "$OPKG_CONF_DIR"
+  printf 'src/gz base http://feed.example/base\n' >"$OPKG_CONF_DIR/base.conf"
+  printf 'src/gz stray http://stray.example/stray\n' >"$OPKG_CONF"
+  run_upgrader -y
+  expect_rc 0
+  grep -q 'Probing feed: http://feed.example/base' "$LOG_FILE" || fail "configured feed not probed: $(cat "$LOG_FILE")"
+  grep -q 'stray.example' "$LOG_FILE" && fail "feed of a file opkg does not read probed"
 }
 
 test_no_recommends_ignores_a_commented_option() {
