@@ -2012,6 +2012,33 @@ TESTS=${*:-$ALL_TESTS}
 passed=0
 failed=0
 
+# A name without its test function would count as passed: the shell only
+# complains on stderr and FAILED stays 0. A test function missing from
+# ALL_TESTS would never run in a full run. Both count as failures.
+known=
+for t in $TESTS; do
+  case $t in
+    test_*) [ "$(command -v "$t")" = "$t" ] && { known="$known $t"; continue; } ;;
+  esac
+  failed=$((failed + 1))
+  printf 'FAIL %-12s %s\n' '' "$t: no such test"
+done
+if [ $# -eq 0 ]; then
+  defined=$(sed -n 's/^\(test_[A-Za-z0-9_]*\) *() *{.*/\1/p' "$TESTS_DIR/${0##*/}")
+  for t in $defined; do
+    case "$ALL_TESTS" in
+      *"
+$t
+"*) ;;
+      *)
+        failed=$((failed + 1))
+        printf 'FAIL %-12s %s\n' '' "$t: missing from ALL_TESTS"
+        ;;
+    esac
+  done
+fi
+TESTS=$known
+
 for label in sh dash busybox; do
   case "$label" in
     busybox)
