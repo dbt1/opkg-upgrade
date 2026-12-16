@@ -609,37 +609,120 @@ root und schreiben nur in ein temporäres Verzeichnis.
 
 ## Beispiele
 
+Die Ausgaben unten stammen aus Läufen mit dem Fake-`opkg` aus `tests/`
+anstelle des echten, für eine Box namens `hd51` mit drei zu
+aktualisierenden Paketen.
+
 **Normale Aktualisierung**
-```bash
+```
 $ opkg-upgrade.sh --yes
-Updating package list...
-Found 3 upgradeable packages:
-- curl: 7.74.0 -> 7.75.0
+Device......: hd51
+System......: Tuxbox-OS
+Version.....: 4.0.32
 ...
-Summary: 3 upgraded, 0 failed, 0 skipped
++-----+----------+-----------+-----------+
+|   # | Package  | Current   | Update    |
++-----+----------+-----------+-----------+
+|   1 | curl     | 7.74.0-r0 | 7.75.0-r0 |
+|   2 | libcurl4 | 7.74.0-r0 | 7.75.0-r0 |
+|   3 | nano     | 5.4-r0    | 5.6-r0    |
++-----+----------+-----------+-----------+
+...
+```
+
+Die ersten Zeilen nennen die Box (`uname -n`) und ihr System
+(`/etc/os-release`). Wo das Beispiel `...` zeigt, gibt opkg seine
+eigenen Zeilen aus: die von `opkg update` vor der Tabelle, die jedes
+`opkg upgrade` nach ihr. Eine eigene Zusammenfassung gibt der Upgrader
+nicht aus. Sein Log (`/tmp/opkg-upgrade.log` oder die mit `--log-file`
+angegebene Datei) hält jeden Schritt fest, darunter eine Zeile wie:
+
+```
+2026-12-16 22:53:18 [opkg-upgrade.sh] [INFO] Done: upgraded=3 failed=0 skipped=0 removed=0 installed=0
 ```
 
 **JSON-Ausgabe**
-```bash
-$ opkg-upgrade.sh --yes --json
+
+`--json` gibt am Ende des Laufs eine Zusammenfassung aus, in einer
+Zeile; mit `--quiet` ist sie die einzige Ausgabe. Zum Lesen
+formatiert:
+
+```
+$ opkg-upgrade.sh --yes --quiet --json
 {
   "upgraded": [
-    {"name": "curl", "from": "7.74.0", "to": "7.75.0"}
+    {
+      "name": "curl",
+      "from": "7.74.0-r0",
+      "to": "7.75.0-r0"
+    },
+    {
+      "name": "libcurl4",
+      "from": "7.74.0-r0",
+      "to": "7.75.0-r0"
+    },
+    {
+      "name": "nano",
+      "from": "5.4-r0",
+      "to": "5.6-r0"
+    }
   ],
   "failed": [],
   "skipped": [],
-  "meta": {"version": "2.0.2"},
+  "summary": {
+    "upgraded": 3,
+    "failed": 0,
+    "skipped": 0
+  },
+  "transaction": {
+    "id": "20261216-225317",
+    "backup_dir": "/tmp/opkg-backup"
+  },
+  "meta": {
+    "host": "hd51",
+    "script": "opkg-upgrade.sh",
+    "version": "0.4.1.21"
+  },
   "removed": [],
   "installed": []
 }
 ```
 
+- `upgraded`, `failed` und `skipped` haben je Paket einen Eintrag;
+  Einträge in `failed` haben zusätzlich `reason`, Einträge in `skipped`
+  haben `name`, `to` und `reason`.
+- `summary` zählt sie.
+- `transaction` nennt den Lauf und sein Backup-Verzeichnis. Nur ein
+  Lauf, der Pakete mit Backups aktualisiert, hat es: Mit `--no-backup`,
+  mit `--dry-run` und wenn nichts zu aktualisieren ist, fehlt es.
+- `meta` nennt die Box (`uname -n`), das Skript und seine Version.
+- `removed` und `installed` nennen die Pakete, die der Lauf entfernt
+  und installiert hat (siehe [Entfernungsliste](#entfernungsliste) und
+  [Lizenzpakete](#lizenzpakete)).
+
 **Live-Events**
-```bash
-$ opkg-upgrade.sh --jsonl
-{"event":"start","package":"curl","old":"7.74.0","new":"7.75.0"}
-{"event":"finish","package":"curl","status":"ok"}
+
+`--jsonl` gibt während des Laufs ein Event je Zeile aus. Mit `--quiet`
+sind die Events die einzige Ausgabe; ohne `--quiet` erscheinen auch die
+Tabelle und opkgs eigene Zeilen, die von `opkg upgrade` zwischen
+`start` und `finish` jedes Pakets.
+
 ```
+$ opkg-upgrade.sh --yes --quiet --jsonl
+{"event":"transaction_start","id":"20261216-225317"}
+{"event":"start","package":"curl","old":"7.74.0-r0","new":"7.75.0-r0"}
+{"event":"finish","package":"curl","status":"ok"}
+{"event":"start","package":"libcurl4","old":"7.74.0-r0","new":"7.75.0-r0"}
+{"event":"finish","package":"libcurl4","status":"ok"}
+{"event":"start","package":"nano","old":"5.4-r0","new":"5.6-r0"}
+{"event":"finish","package":"nano","status":"ok"}
+{"event":"transaction_commit","id":"20261216-225317"}
+```
+
+`finish` meldet den Status `ok`, `ok_downgrade`, `fail`, `skipped` oder,
+mit `--dry-run`, `dryrun`. Weitere Events sind `queue`, `skip`,
+`remove`, `install`, `configure`, `lic-packages`, `rollback_start`,
+`rollback_complete`, `host_resolved` und `hosts_added`.
 
 ---
 

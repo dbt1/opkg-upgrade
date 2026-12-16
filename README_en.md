@@ -587,37 +587,119 @@ only to a temporary directory.
 
 ## Examples
 
+The outputs below come from runs with the fake `opkg` of `tests/` in
+place of the real one, for a box named `hd51` with three packages to
+upgrade.
+
 **Normal update**
-```bash
+```
 $ opkg-upgrade.sh --yes
-Updating package list...
-Found 3 upgradeable packages:
-- curl: 7.74.0 -> 7.75.0
+Device......: hd51
+System......: Tuxbox-OS
+Version.....: 4.0.32
 ...
-Summary: 3 upgraded, 0 failed, 0 skipped
++-----+----------+-----------+-----------+
+|   # | Package  | Current   | Update    |
++-----+----------+-----------+-----------+
+|   1 | curl     | 7.74.0-r0 | 7.75.0-r0 |
+|   2 | libcurl4 | 7.74.0-r0 | 7.75.0-r0 |
+|   3 | nano     | 5.4-r0    | 5.6-r0    |
++-----+----------+-----------+-----------+
+...
+```
+
+The first lines name the box (`uname -n`) and its system
+(`/etc/os-release`). Where the example shows `...`, opkg prints its own
+lines: those of `opkg update` before the table, those of each
+`opkg upgrade` after it. The upgrader prints no summary of its own. Its
+log (`/tmp/opkg-upgrade.log`, or the file given with `--log-file`)
+records every step and holds a line such as:
+
+```
+2026-12-16 22:53:18 [opkg-upgrade.sh] [INFO] Done: upgraded=3 failed=0 skipped=0 removed=0 installed=0
 ```
 
 **JSON output**
-```bash
-$ opkg-upgrade.sh --yes --json
+
+`--json` prints a summary at the end of the run, on one line; with
+`--quiet`, it is the only output. Formatted for reading:
+
+```
+$ opkg-upgrade.sh --yes --quiet --json
 {
   "upgraded": [
-    {"name": "curl", "from": "7.74.0", "to": "7.75.0"}
+    {
+      "name": "curl",
+      "from": "7.74.0-r0",
+      "to": "7.75.0-r0"
+    },
+    {
+      "name": "libcurl4",
+      "from": "7.74.0-r0",
+      "to": "7.75.0-r0"
+    },
+    {
+      "name": "nano",
+      "from": "5.4-r0",
+      "to": "5.6-r0"
+    }
   ],
   "failed": [],
   "skipped": [],
-  "meta": {"version": "2.0.2"},
+  "summary": {
+    "upgraded": 3,
+    "failed": 0,
+    "skipped": 0
+  },
+  "transaction": {
+    "id": "20261216-225317",
+    "backup_dir": "/tmp/opkg-backup"
+  },
+  "meta": {
+    "host": "hd51",
+    "script": "opkg-upgrade.sh",
+    "version": "0.4.1.21"
+  },
   "removed": [],
   "installed": []
 }
 ```
 
+- `upgraded`, `failed` and `skipped` hold one entry per package;
+  entries in `failed` also have a `reason`, entries in `skipped` have
+  `name`, `to` and `reason`.
+- `summary` counts them.
+- `transaction` names the run and its backup directory. Only a run that
+  upgrades packages with backups has it: it is missing with
+  `--no-backup`, with `--dry-run` and when there is nothing to upgrade.
+- `meta` names the box (`uname -n`), the script and its version.
+- `removed` and `installed` name the packages the run removed and
+  installed (see [Removal list](#removal-list) and
+  [Licence packages](#licence-packages)).
+
 **Live events**
-```bash
-$ opkg-upgrade.sh --jsonl
-{"event":"start","package":"curl","old":"7.74.0","new":"7.75.0"}
-{"event":"finish","package":"curl","status":"ok"}
+
+`--jsonl` prints one event per line while the run goes on. With
+`--quiet`, the events are the only output; without it, the table and
+opkg's own lines appear as well, those of `opkg upgrade` between the
+`start` and the `finish` of each package.
+
 ```
+$ opkg-upgrade.sh --yes --quiet --jsonl
+{"event":"transaction_start","id":"20261216-225317"}
+{"event":"start","package":"curl","old":"7.74.0-r0","new":"7.75.0-r0"}
+{"event":"finish","package":"curl","status":"ok"}
+{"event":"start","package":"libcurl4","old":"7.74.0-r0","new":"7.75.0-r0"}
+{"event":"finish","package":"libcurl4","status":"ok"}
+{"event":"start","package":"nano","old":"5.4-r0","new":"5.6-r0"}
+{"event":"finish","package":"nano","status":"ok"}
+{"event":"transaction_commit","id":"20261216-225317"}
+```
+
+`finish` reports the status `ok`, `ok_downgrade`, `fail`, `skipped`
+or, with `--dry-run`, `dryrun`. Other events are `queue`, `skip`,
+`remove`, `install`, `configure`, `lic-packages`, `rollback_start`,
+`rollback_complete`, `host_resolved` and `hosts_added`.
 
 ---
 
